@@ -972,6 +972,17 @@ pub fn run() {
 
                 input_monitor::init(window);
                 input_monitor::start_monitoring();
+
+                #[cfg(target_os = "windows")]
+                {
+                    let hidden_helpers =
+                        commands::window_utils::hide_tauri_system_invisible_windows(
+                            &app.config().identifier,
+                        );
+                    if hidden_helpers > 0 {
+                        tracing::info!("Hidden {hidden_helpers} Tauri system helper window(s)");
+                    }
+                }
             }
 
             #[cfg(target_os = "windows")]
