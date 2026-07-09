@@ -9,6 +9,12 @@ static IMAGE_PREVIEW_TOKEN: AtomicU64 = AtomicU64::new(0);
 static TEXT_PREVIEW_TOKEN: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
+fn image_preview_window_effect(_requested_effect: Option<&str>) -> &'static str {
+    // Image previews are large transparent canvases; DWM materials fill the whole canvas.
+    "none"
+}
+
+#[inline]
 fn promote_preview_token(slot: &AtomicU64, token: u64) -> bool {
     slot.fetch_max(token, Ordering::AcqRel);
     slot.load(Ordering::Acquire) == token
@@ -104,6 +110,7 @@ pub async fn show_image_preview(
     if token != 0 && !promote_preview_token(&IMAGE_PREVIEW_TOKEN, token) {
         return Ok(());
     }
+    let image_window_effect = image_preview_window_effect(window_effect.as_deref());
 
     // 守卫：主窗必须可见，否则拒绝显示预览。
     // 防御悬停倒计时与主窗关闭之间的竞态：即便 token 巧合匹配通过 promote，
@@ -122,7 +129,7 @@ pub async fn show_image_preview(
         w
     } else {
         newly_created = true;
-        let w = tauri::WebviewWindowBuilder::new(
+        tauri::WebviewWindowBuilder::new(
             &app,
             "image-preview",
             tauri::WebviewUrl::App("/image-preview.html".into()),
@@ -137,12 +144,9 @@ pub async fn show_image_preview(
         .focused(false)
         .visible(false)
         .build()
-        .map_err(|e| format!("创建预览窗口失败: {e}"))?;
-
-        apply_preview_window_effect(&w, window_effect.as_deref());
-
-        w
+        .map_err(|e| format!("创建预览窗口失败: {e}"))?
     };
+    apply_preview_window_effect(&window, Some(image_window_effect));
 
     if token != 0 && !is_preview_token_current(&IMAGE_PREVIEW_TOKEN, token) {
         return Ok(());
@@ -180,7 +184,7 @@ pub async fn show_image_preview(
             "sharpCorners": sharp_corners.unwrap_or(false),
             "colorTheme": color_theme.as_deref().unwrap_or("default"),
             "systemAccent": system_accent,
-            "windowEffect": window_effect.as_deref().unwrap_or("none"),
+            "windowEffect": image_window_effect,
             "uiFontFamily": ui_font_family,
         }),
     );
@@ -418,7 +422,7 @@ pub fn sync_preview_window_effects(app: tauri::AppHandle, window_effect: Option<
         apply_preview_window_effect(&w, effect);
     }
     if let Some(w) = app.get_webview_window("image-preview") {
-        apply_preview_window_effect(&w, effect);
+        apply_preview_window_effect(&w, Some(image_preview_window_effect(effect)));
     }
 }
 
@@ -457,6 +461,24 @@ fn apply_preview_window_effect(window: &tauri::WebviewWindow, effect: Option<&st
 
 #[cfg(not(target_os = "windows"))]
 fn apply_preview_window_effect(_window: &tauri::WebviewWindow, _effect: Option<&str>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_preview_forces_transparent_window_effect() {
+        for requested in [
+            Some("mica"),
+            Some("acrylic"),
+            Some("tabbed"),
+            Some("none"),
+            None,
+        ] {
+            assert_eq!(image_preview_window_effect(requested), "none");
+        }
+    }
+}
 
 #[tauri::command]
 pub fn set_log_to_file(enabled: bool) -> Result<(), String> {
