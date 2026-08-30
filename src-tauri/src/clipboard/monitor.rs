@@ -445,6 +445,17 @@ fn read_clipboard_content_inner(
     // ── 3. 探测图片格式 ──
     let image_result = ctx.get_image_dib().ok();
 
+    // WPS 单元格图片不会提供标准位图格式，而是同时提供 DISPIMG 公式和
+    // 指向 ksohtml 临时 PNG 的 HTML。必须在临时文件仍存在时立即复制。
+    if let Some(path) = wps_dispimg_local_image_path(html.as_deref(), text.as_deref()) {
+        if let Some(content) = load_local_image_capture(&path, max_image_bytes, capture_dir) {
+            debug!("Captured WPS DISPIMG source as image: {:?}", path);
+            return Some(content);
+        }
+
+        warn!("Failed to capture WPS DISPIMG source: {:?}", path);
+    }
+
     // 图片站点/网页应用复制图片时常只放一个 image-only HTML 片段：
     // <img src="blob:..."> 或 <img src="https://...">。保存为 HTML 后只会显示源码。
     if let Some(src) = html.as_deref().and_then(image_only_html_src) {
@@ -621,6 +632,46 @@ fn download_remote_image_capture(
     write_png_capture(&png_bytes, width, height, None, capture_dir)
 }
 
+fn load_local_image_capture(
+    path: &std::path::Path,
+    max_image_bytes: usize,
+    capture_dir: &std::path::Path,
+) -> Option<ClipboardContent> {
+    let encoded_limit = remote_image_encoded_limit(max_image_bytes);
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > encoded_limit as u64 {
+        return None;
+    }
+
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() > encoded_limit {
+        return None;
+    }
+
+    let decoded = match image::load_from_memory(&bytes) {
+        Ok(image) => image,
+        Err(e) => {
+            warn!("Failed to decode local HTML image source: {}", e);
+            return None;
+        }
+    };
+    let rgba = decoded.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    if image_exceeds_max_rgba_bytes(width, height, max_image_bytes) {
+        return None;
+    }
+
+    let mut png_bytes = Vec::new();
+    if image::codecs::png::PngEncoder::new(&mut png_bytes)
+        .write_image(rgba.as_raw(), width, height, image::ColorType::Rgba8.into())
+        .is_err()
+    {
+        return None;
+    }
+
+    write_png_capture(&png_bytes, width, height, None, capture_dir)
+}
+
 fn remote_image_encoded_limit(max_image_bytes: usize) -> usize {
     if max_image_bytes > 0 {
         max_image_bytes.min(MAX_REMOTE_IMAGE_DOWNLOAD_BYTES)
@@ -707,6 +758,40 @@ fn read_rtf_from_context(ctx: &ClipboardContext) -> Option<String> {
 #[cfg(test)]
 fn is_ephemeral_blob_image_html(html: &str) -> bool {
     image_only_html_src(html).is_some_and(|src| is_blob_url(&src))
+}
+
+fn wps_dispimg_local_image_path(html: Option<&str>, text: Option<&str>) -> Option<PathBuf> {
+    let formula = text?.trim();
+    if !formula
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("=DISPIMG("))
+        || !formula.ends_with(')')
+    {
+        return None;
+    }
+
+    let src = first_img_src(html?)?;
+    local_file_url_to_path(&decode_html_attr_value(src.trim()))
+}
+
+fn local_file_url_to_path(src: &str) -> Option<PathBuf> {
+    let trimmed = src.trim();
+    if !trimmed
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+    {
+        return None;
+    }
+
+    let path_part = trimmed[5..].trim_start_matches('/');
+    let decoded = urlencoding::decode(path_part).ok()?;
+    let normalized = decoded.replace('/', "\\");
+    let bytes = normalized.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return None;
+    }
+
+    Some(PathBuf::from(normalized))
 }
 
 fn image_only_html_src(html: &str) -> Option<String> {
@@ -960,6 +1045,65 @@ mod tests {
         "#;
 
         assert_eq!(image_only_html_src(html), None);
+    }
+
+    #[test]
+    fn extracts_wps_dispimg_local_image_path() {
+        let html = r#"
+            <html>
+            <head><style>td { color: #000; }</style></head>
+            <body>
+            <table><tr><td><img src="file:///C:\Users\tester\AppData\Local\Temp\ksohtml\clip_cell_image127.png"></td></tr></table>
+            </body>
+            </html>
+        "#;
+
+        assert_eq!(
+            wps_dispimg_local_image_path(
+                Some(html),
+                Some(r#"=DISPIMG("ID_4C81F4FC02BB474CA8B244DA2AD14E5E",1)"#)
+            ),
+            Some(PathBuf::from(
+                r"C:\Users\tester\AppData\Local\Temp\ksohtml\clip_cell_image127.png"
+            ))
+        );
+    }
+
+    #[test]
+    fn does_not_treat_regular_wps_table_html_as_dispimg() {
+        let html = r#"<table><tr><td><img src="file:///C:\Temp\cell.png"></td></tr></table>"#;
+
+        assert_eq!(
+            wps_dispimg_local_image_path(Some(html), Some("普通单元格文字")),
+            None
+        );
+    }
+
+    #[test]
+    fn captures_wps_local_image_file() {
+        let capture_dir = std::env::temp_dir().join(format!(
+            "elegant_clipboard_wps_image_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&capture_dir).unwrap();
+        let source_path = capture_dir.join("wps_source.png");
+
+        let source = image::RgbaImage::from_pixel(3, 2, image::Rgba([20, 40, 60, 255]));
+        source.save(&source_path).unwrap();
+
+        let content =
+            load_local_image_capture(&source_path, 50 * 1024 * 1024, &capture_dir).unwrap();
+        match &content {
+            ClipboardContent::ImageFile(capture) => {
+                assert_eq!((capture.width, capture.height), (3, 2));
+                assert!(capture.temp_path.exists());
+                assert!(capture.byte_size > 0);
+            }
+            other => panic!("expected image capture, got {other:?}"),
+        }
+
+        drop(content);
+        let _ = std::fs::remove_dir_all(capture_dir);
     }
 
     #[test]
