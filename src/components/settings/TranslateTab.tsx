@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { Eye16Regular, EyeOff16Regular } from "@fluentui/react-icons";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { SettingsCard, SettingsCardHeader } from "@/components/settings/SettingSection";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -26,6 +27,8 @@ export function TranslateTab() {
     googleApiKey, setGoogleApiKey,
     baiduAppId, setBaiduAppId,
     baiduSecretKey, setBaiduSecretKey,
+    youdaoAppKey, setYoudaoAppKey,
+    youdaoAppSecret, setYoudaoAppSecret,
     openaiEndpoint, setOpenaiEndpoint,
     openaiApiKey, setOpenaiApiKey,
     openaiModel, setOpenaiModel,
@@ -38,6 +41,7 @@ export function TranslateTab() {
 
   const [showGoogleKey, setShowGoogleKey] = useState(false);
   const [showBaiduKey, setShowBaiduKey] = useState(false);
+  const [showYoudaoSecret, setShowYoudaoSecret] = useState(false);
   const [showOpenaiKey, setShowOpenaiKey] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
@@ -92,8 +96,35 @@ export function TranslateTab() {
 
   useEffect(() => {
     if (tsRecording) {
+      let disposed = false;
+      let stopListening: (() => void) | undefined;
+      const setupNativeRecording = async () => {
+        const stop = await listen<string>("translate-shortcut-recorded", (event) => {
+          setTsTempShortcut(event.payload);
+          setTsShortcutError("");
+        });
+        if (disposed) {
+          stop();
+          return;
+        }
+        stopListening = stop;
+        await invoke("set_translate_shortcut_recording", { active: true });
+        if (disposed) {
+          await invoke("set_translate_shortcut_recording", { active: false });
+        }
+      };
+      setupNativeRecording().catch((error) => {
+        logError("Failed to enable native shortcut recording:", error);
+      });
       window.addEventListener("keydown", handleTsKeyDown);
-      return () => window.removeEventListener("keydown", handleTsKeyDown);
+      return () => {
+        disposed = true;
+        stopListening?.();
+        window.removeEventListener("keydown", handleTsKeyDown);
+        invoke("set_translate_shortcut_recording", { active: false }).catch((error) => {
+          logError("Failed to disable native shortcut recording:", error);
+        });
+      };
     }
   }, [tsRecording, handleTsKeyDown]);
 
@@ -252,6 +283,38 @@ export function TranslateTab() {
                       {t("settings.translate.baiduPlatform")}
                     </a>
                     {" "}{t("settings.translate.linkGetBaiduKey")}
+                  </p>
+                </div>
+              )}
+
+              {provider === "youdao" && (
+                <div className="space-y-2 pt-1">
+                  <div className="space-y-1.5">
+                    <Label className="text-xs">{t("settings.translate.youdaoAppKey")}</Label>
+                    <Input className="h-8 text-xs" placeholder={t("settings.translate.youdaoAppKeyPlaceholder")} value={youdaoAppKey}
+                      onChange={(e) => { const v = e.target.value; useTranslateSettings.setState({ youdaoAppKey: v }); debounced("youdaoAppKey", setYoudaoAppKey, v); }}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label className="text-xs">{t("settings.translate.youdaoAppSecret")}</Label>
+                    <div className="relative">
+                      <Input className="h-8 text-xs pr-8" type={showYoudaoSecret ? "text" : "password"}
+                        placeholder={t("settings.translate.youdaoAppSecretPlaceholder")} value={youdaoAppSecret}
+                        onChange={(e) => { const v = e.target.value; useTranslateSettings.setState({ youdaoAppSecret: v }); debounced("youdaoAppSecret", setYoudaoAppSecret, v); }}
+                      />
+                      <button type="button" className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-surface"
+                        onClick={() => setShowYoudaoSecret(!showYoudaoSecret)}>
+                        {showYoudaoSecret ? <EyeOff16Regular className="w-3.5 h-3.5" /> : <Eye16Regular className="w-3.5 h-3.5" />}
+                      </button>
+                    </div>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {t("settings.translate.visitBefore")}{" "}
+                    <a className="text-primary hover:underline cursor-pointer"
+                      onClick={() => import("@tauri-apps/plugin-opener").then(({ openUrl }) => openUrl("https://ai.youdao.com/console/#/"))}>
+                      {t("settings.translate.youdaoPlatform")}
+                    </a>
+                    {" "}{t("settings.translate.linkGetYoudaoKey")}
                   </p>
                 </div>
               )}
@@ -422,6 +485,17 @@ export function TranslateTab() {
                     </div>
                   )}
                 </div>
+                {tsRecording && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-xs text-muted-foreground">{t("settings.translate.spaceShortcutPresets")}</span>
+                    {["Alt+Space", "Ctrl+Space"].map((shortcut) => (
+                      <Button key={shortcut} variant="outline" size="sm" className="h-7 px-2 font-mono text-xs"
+                        onClick={() => { setTsTempShortcut(shortcut); setTsShortcutError(""); }}>
+                        {shortcut}
+                      </Button>
+                    ))}
+                  </div>
+                )}
                 {tsShortcutError && <p className="text-xs text-destructive">{tsShortcutError}</p>}
               </div>
             )}

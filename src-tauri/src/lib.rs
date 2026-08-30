@@ -134,7 +134,7 @@ pub fn toggle_shortcuts_disabled(app: &tauri::AppHandle) -> bool {
         apply_paste_shortcuts(app, &shortcuts, PasteKind::Quick);
         let fav_shortcuts = CURRENT_FAVORITE_PASTE_SHORTCUTS.read().clone();
         apply_paste_shortcuts(app, &fav_shortcuts, PasteKind::Favorite);
-        commands::translate::register_translate_selection_shortcut(app);
+        let _ = commands::translate::register_translate_selection_shortcut(app);
         tracing::info!("All shortcuts re-enabled");
     }
     disabled
@@ -1002,7 +1002,8 @@ pub fn run() {
                     );
                 }
                 if settings.get_bool("plugin_translate_enabled", false) {
-                    commands::translate::register_translate_selection_shortcut(app.handle());
+                    let _ =
+                        commands::translate::register_translate_selection_shortcut(app.handle());
                 }
             }
 
@@ -1186,6 +1187,7 @@ pub fn run() {
             commands::translate::open_translate_result_window,
             commands::translate::set_translate_window_pinned,
             commands::translate::is_translate_window_pinned,
+            commands::translate::set_translate_shortcut_recording,
             commands::translate::update_translate_selection_shortcut,
             commands::translate::translate_window_ready,
             commands::settings::get_settings_batch,

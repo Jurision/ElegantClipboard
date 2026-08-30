@@ -215,6 +215,25 @@ mod tests {
     }
 
     #[test]
+    fn modifier_space_combinations() {
+        let alt_space = parse_shortcut("ALT+SPACE").unwrap();
+        assert_eq!(alt_space.key, tauri_plugin_global_shortcut::Code::Space);
+        assert!(
+            alt_space
+                .mods
+                .contains(tauri_plugin_global_shortcut::Modifiers::ALT)
+        );
+
+        let ctrl_space = parse_shortcut("CTRL+SPACE").unwrap();
+        assert_eq!(ctrl_space.key, tauri_plugin_global_shortcut::Code::Space);
+        assert!(
+            ctrl_space
+                .mods
+                .contains(tauri_plugin_global_shortcut::Modifiers::CONTROL)
+        );
+    }
+
+    #[test]
     fn arrow_keys() {
         assert!(parse_shortcut("UP").is_some());
         assert!(parse_shortcut("ARROWUP").is_some());

@@ -6,7 +6,7 @@ import { notifyTranslateAvailabilityChanged } from "@/lib/translate-availability
 
 const SYNC_EVENT = "translate-settings-changed";
 
-export type TranslateProvider = "microsoft" | "google_free" | "google_api" | "baidu" | "deeplx" | "openai";
+export type TranslateProvider = "microsoft" | "google_free" | "google_api" | "baidu" | "youdao" | "deeplx" | "openai";
 export type LanguageMode = "auto" | "manual";
 
 export interface TranslateSettings {
@@ -20,6 +20,8 @@ export interface TranslateSettings {
   googleApiKey: string;
   baiduAppId: string;
   baiduSecretKey: string;
+  youdaoAppKey: string;
+  youdaoAppSecret: string;
   openaiEndpoint: string;
   openaiApiKey: string;
   openaiModel: string;
@@ -42,6 +44,8 @@ interface TranslateSettingsStore extends TranslateSettings {
   setGoogleApiKey: (key: string) => void;
   setBaiduAppId: (id: string) => void;
   setBaiduSecretKey: (key: string) => void;
+  setYoudaoAppKey: (key: string) => void;
+  setYoudaoAppSecret: (secret: string) => void;
   setOpenaiEndpoint: (url: string) => void;
   setOpenaiApiKey: (key: string) => void;
   setOpenaiModel: (model: string) => void;
@@ -62,6 +66,8 @@ const DEFAULT_TRANSLATE_SETTINGS: TranslateSettings = {
   googleApiKey: "",
   baiduAppId: "",
   baiduSecretKey: "",
+  youdaoAppKey: "",
+  youdaoAppSecret: "",
   openaiEndpoint: "",
   openaiApiKey: "",
   openaiModel: "",
@@ -89,6 +95,8 @@ const FIELD_TO_DB_KEY: Record<keyof TranslateSettings, string> = {
   googleApiKey: "translate_google_api_key",
   baiduAppId: "translate_baidu_app_id",
   baiduSecretKey: "translate_baidu_secret_key",
+  youdaoAppKey: "translate_youdao_app_key",
+  youdaoAppSecret: "translate_youdao_app_secret",
   openaiEndpoint: "translate_openai_endpoint",
   openaiApiKey: "translate_openai_api_key",
   openaiModel: "translate_openai_model",
@@ -123,7 +131,7 @@ function updateAndPersist(
 ) {
   set(patch as Partial<TranslateSettingsStore>);
   emit(SYNC_EVENT, patch).catch((error) => {
-    logError("Failed to broadcast translate settings change:", error);
+    console.warn("[ElegantClipboard] Failed to broadcast translate settings change:", error);
   });
   const snapshot = { ...pickTranslateData(get()), ...patch };
   const changed = (Object.entries(FIELD_TO_DB_KEY) as [keyof TranslateSettings, string][])
@@ -195,6 +203,8 @@ export const useTranslateSettings = create<TranslateSettingsStore>((set, get) =>
     setGoogleApiKey: makeSetter("googleApiKey"),
     setBaiduAppId: makeSetter("baiduAppId"),
     setBaiduSecretKey: makeSetter("baiduSecretKey"),
+    setYoudaoAppKey: makeSetter("youdaoAppKey"),
+    setYoudaoAppSecret: makeSetter("youdaoAppSecret"),
     setOpenaiEndpoint: makeSetter("openaiEndpoint"),
     setOpenaiApiKey: makeSetter("openaiApiKey"),
     setOpenaiModel: makeSetter("openaiModel"),

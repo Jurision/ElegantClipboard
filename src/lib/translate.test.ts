@@ -1,5 +1,11 @@
+import { invoke } from "@tauri-apps/api/core";
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { translateText, getLanguages, getProviderOptions } from "./translate";
+import {
+  getConfiguredProviderOptions,
+  getLanguages,
+  getProviderOptions,
+  translateText,
+} from "./translate";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn((command: string, args?: Record<string, unknown>) => {
@@ -35,6 +41,8 @@ const mockGetState = vi.fn().mockReturnValue({
   googleApiKey: "",
   baiduAppId: "",
   baiduSecretKey: "",
+  youdaoAppKey: "",
+  youdaoAppSecret: "",
   openaiEndpoint: "",
   openaiApiKey: "",
   openaiModel: "",
@@ -62,8 +70,8 @@ describe("translate", () => {
   });
 
   describe("getProviderOptions", () => {
-    it("has 6 providers", () => {
-      expect(getProviderOptions()).toHaveLength(6);
+    it("has 7 providers", () => {
+      expect(getProviderOptions()).toHaveLength(7);
     });
 
     it("has Microsoft provider", () => {
@@ -73,10 +81,15 @@ describe("translate", () => {
     it("has OpenAI provider", () => {
       expect(getProviderOptions().find((p) => p.value === "openai")).toBeDefined();
     });
+
+    it("has Youdao provider", () => {
+      expect(getProviderOptions().find((p) => p.value === "youdao")).toBeDefined();
+    });
   });
 
   describe("translateText", () => {
     beforeEach(() => {
+      vi.mocked(invoke).mockClear();
       mockGetState.mockReturnValue({
         enabled: true,
         languageMode: "auto",
@@ -89,6 +102,8 @@ describe("translate", () => {
         googleApiKey: "",
         baiduAppId: "",
         baiduSecretKey: "",
+        youdaoAppKey: "",
+        youdaoAppSecret: "",
         openaiEndpoint: "",
         openaiApiKey: "",
         openaiModel: "",
@@ -117,6 +132,49 @@ describe("translate", () => {
       });
       const result = await translateText("Hello");
       expect(result).toBe("Translated text");
+    });
+
+    it("uses an explicit provider override", async () => {
+      await translateText("Hello", "openai");
+      expect(invoke).toHaveBeenCalledWith(
+        "translate_text",
+        expect.objectContaining({ provider: "openai" }),
+      );
+    });
+  });
+
+  describe("getConfiguredProviderOptions", () => {
+    it("always includes providers that need no API configuration", () => {
+      const options = getConfiguredProviderOptions({
+        googleApiKey: "",
+        baiduAppId: "",
+        baiduSecretKey: "",
+        youdaoAppKey: "",
+        youdaoAppSecret: "",
+        deeplxEndpoint: "",
+        openaiApiKey: "",
+      });
+      expect(options.map((option) => option.value)).toEqual(["microsoft", "google_free"]);
+    });
+
+    it("only includes API providers with complete required configuration", () => {
+      const options = getConfiguredProviderOptions({
+        googleApiKey: "google-key",
+        baiduAppId: "baidu-id",
+        baiduSecretKey: "",
+        youdaoAppKey: "youdao-key",
+        youdaoAppSecret: "youdao-secret",
+        deeplxEndpoint: "https://deeplx.example.com",
+        openaiApiKey: "openai-key",
+      });
+      expect(options.map((option) => option.value)).toEqual([
+        "microsoft",
+        "google_free",
+        "google_api",
+        "youdao",
+        "deeplx",
+        "openai",
+      ]);
     });
   });
 });

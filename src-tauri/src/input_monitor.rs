@@ -207,11 +207,15 @@ pub fn setup_translate_window(window: &WebviewWindow) {
     TRANSLATE_WINDOW_PINNED.store(false, Ordering::Relaxed);
 
     let window = window.clone();
+    let event_window = window.clone();
     window.on_window_event(move |event| {
         if matches!(
             event,
             tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
         ) {
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                crate::commands::translate::save_translate_window_size(&event_window);
+            }
             info!("[INPUT_MONITOR] translate window closed/destroyed");
             cleanup_translate_window();
         }

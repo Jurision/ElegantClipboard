@@ -76,7 +76,7 @@ function localizeTranslateError(error: unknown): string {
   return localized !== i18nKey ? localized : error;
 }
 
-export async function translateText(text: string): Promise<string> {
+export async function translateText(text: string, providerOverride?: TranslateProvider): Promise<string> {
   const settings = useTranslateSettings.getState();
   if (!settings.enabled) throw new Error(t("translate.errors.FEATURE_DISABLED"));
 
@@ -87,13 +87,15 @@ export async function translateText(text: string): Promise<string> {
       text,
       from,
       to,
-      provider: settings.provider,
+      provider: providerOverride ?? settings.provider,
       proxyMode: settings.proxyMode,
       proxyUrl: settings.proxyUrl,
       deeplxEndpoint: settings.deeplxEndpoint || null,
       googleApiKey: settings.googleApiKey || null,
       baiduAppId: settings.baiduAppId || null,
       baiduSecretKey: settings.baiduSecretKey || null,
+      youdaoAppKey: settings.youdaoAppKey || null,
+      youdaoAppSecret: settings.youdaoAppSecret || null,
       openaiEndpoint: settings.openaiEndpoint || null,
       openaiApiKey: settings.openaiApiKey || null,
       openaiModel: settings.openaiModel || null,
@@ -110,9 +112,41 @@ export function getProviderOptions(): { value: TranslateProvider; label: string;
     { value: "google_free", label: t("translate.provider.googleFree"), needsConfig: false },
     { value: "google_api", label: t("translate.provider.googleApi"), needsConfig: true },
     { value: "baidu", label: t("translate.provider.baidu"), needsConfig: true },
+    { value: "youdao", label: t("translate.provider.youdao"), needsConfig: true },
     { value: "deeplx", label: "DeepLX", needsConfig: true },
     { value: "openai", label: "OpenAI / AI", needsConfig: true },
   ];
+}
+
+export type TranslateProviderConfig = Pick<
+  ReturnType<typeof useTranslateSettings.getState>,
+  | "googleApiKey"
+  | "baiduAppId"
+  | "baiduSecretKey"
+  | "youdaoAppKey"
+  | "youdaoAppSecret"
+  | "deeplxEndpoint"
+  | "openaiApiKey"
+>;
+
+export function getConfiguredProviderOptions(config: TranslateProviderConfig = useTranslateSettings.getState()) {
+  const hasValue = (value: string) => value.trim().length > 0;
+  return getProviderOptions().filter(({ value }) => {
+    switch (value) {
+      case "google_api":
+        return hasValue(config.googleApiKey);
+      case "baidu":
+        return hasValue(config.baiduAppId) && hasValue(config.baiduSecretKey);
+      case "youdao":
+        return hasValue(config.youdaoAppKey) && hasValue(config.youdaoAppSecret);
+      case "deeplx":
+        return hasValue(config.deeplxEndpoint);
+      case "openai":
+        return hasValue(config.openaiApiKey);
+      default:
+        return true;
+    }
+  });
 }
 
 /** @deprecated use getProviderOptions() */

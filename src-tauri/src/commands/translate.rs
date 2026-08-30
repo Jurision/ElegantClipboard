@@ -1,4 +1,5 @@
 use clipboard_rs::Clipboard as ClipboardTrait;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tauri::{Emitter, Manager, State};
 
@@ -266,6 +267,128 @@ fn translate_baidu(
     }
 }
 
+fn youdao_language(lang: &str) -> &str {
+    match lang {
+        "auto" => "auto",
+        "zh" => "zh-CHS",
+        "en" => "en",
+        "ja" => "ja",
+        "ko" => "ko",
+        "fr" => "fr",
+        "de" => "de",
+        "es" => "es",
+        "pt" => "pt",
+        "ru" => "ru",
+        "ar" => "ar",
+        "it" => "it",
+        "th" => "th",
+        "vi" => "vi",
+        other => other,
+    }
+}
+
+/// 有道 v3 签名中的 input：20 字符以内用原文，否则为前 10 字符 + 字符数 + 后 10 字符。
+fn youdao_sign_input(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= 20 {
+        return text.to_string();
+    }
+    let head: String = chars.iter().take(10).collect();
+    let tail: String = chars.iter().skip(chars.len() - 10).collect();
+    format!("{head}{}{tail}", chars.len())
+}
+
+fn parse_youdao_result(val: &serde_json::Value) -> Result<String, String> {
+    let error_code = val["errorCode"]
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| val["errorCode"].as_i64().map(|code| code.to_string()))
+        .unwrap_or_else(|| "UNKNOWN".to_string());
+    if error_code != "0" {
+        return Err(format!("TRANSLATE:PROVIDER_ERROR:youdao:{error_code}"));
+    }
+
+    let translations = val["translation"]
+        .as_array()
+        .ok_or_else(|| "TRANSLATE:INVALID_FORMAT:youdao.translation".to_string())?;
+    let translated: Vec<&str> = translations
+        .iter()
+        .filter_map(|item| item.as_str())
+        .collect();
+    if translated.is_empty() {
+        Err("TRANSLATE:EMPTY_RESULT".to_string())
+    } else {
+        Ok(translated.join("\n"))
+    }
+}
+
+/// 有道智云文本翻译（v3 SHA-256 签名）。
+fn translate_youdao(
+    client: &reqwest::blocking::Client,
+    text: &str,
+    from: &str,
+    to: &str,
+    app_key: &str,
+    app_secret: &str,
+) -> Result<String, String> {
+    if app_key.trim().is_empty() || app_secret.trim().is_empty() {
+        return Err("TRANSLATE:INVALID_CONFIG:YOUDAO_CREDENTIALS".to_string());
+    }
+
+    let salt = uuid::Uuid::new_v4().to_string();
+    let curtime = chrono::Utc::now().timestamp().to_string();
+    let sign_source = format!(
+        "{}{}{}{}{}",
+        app_key,
+        youdao_sign_input(text),
+        salt,
+        curtime,
+        app_secret
+    );
+    let sign = format!("{:x}", Sha256::digest(sign_source.as_bytes()));
+    let params = [
+        ("q", text),
+        ("from", youdao_language(from)),
+        ("to", youdao_language(to)),
+        ("appKey", app_key),
+        ("salt", salt.as_str()),
+        ("sign", sign.as_str()),
+        ("signType", "v3"),
+        ("curtime", curtime.as_str()),
+    ];
+
+    let resp = client
+        .post("https://openapi.youdao.com/api")
+        .form(&params)
+        .send()
+        .map_err(|e| format!("TRANSLATE:REQUEST_FAILED:{e}"))?;
+    let val = parse_response(resp, "youdao")?;
+    parse_youdao_result(&val)
+}
+
+fn build_openai_request_body(
+    text: &str,
+    from: &str,
+    to: &str,
+    model_id: &str,
+) -> serde_json::Value {
+    let from_desc = if from == "auto" {
+        "auto-detected language"
+    } else {
+        from
+    };
+    let system_prompt = format!(
+        "You are a professional translator. Translate the following text from {from_desc} to {to}. Only output the translation, no explanations.",
+    );
+    serde_json::json!({
+        "model": model_id,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": text },
+        ],
+    })
+}
+
 /// OpenAI / AI 翻译
 fn translate_openai(
     client: &reqwest::blocking::Client,
@@ -290,22 +413,7 @@ fn translate_openai(
     } else {
         model
     };
-    let from_desc = if from == "auto" {
-        "auto-detected language"
-    } else {
-        from
-    };
-    let system_prompt = format!(
-        "You are a professional translator. Translate the following text from {from_desc} to {to}. Only output the translation, no explanations.",
-    );
-    let body = serde_json::json!({
-        "model": model_id,
-        "messages": [
-            { "role": "system", "content": system_prompt },
-            { "role": "user", "content": text },
-        ],
-        "temperature": 0.3,
-    });
+    let body = build_openai_request_body(text, from, to, model_id);
     let resp = client
         .post(&url)
         .header("Authorization", format!("Bearer {api_key}"))
@@ -334,6 +442,8 @@ pub async fn translate_text(
     google_api_key: Option<String>,
     baidu_app_id: Option<String>,
     baidu_secret_key: Option<String>,
+    youdao_app_key: Option<String>,
+    youdao_app_secret: Option<String>,
     openai_endpoint: Option<String>,
     openai_api_key: Option<String>,
     openai_model: Option<String>,
@@ -365,6 +475,14 @@ pub async fn translate_text(
                 &to,
                 &baidu_app_id.unwrap_or_default(),
                 &baidu_secret_key.unwrap_or_default(),
+            ),
+            "youdao" => translate_youdao(
+                &client,
+                &text,
+                &from,
+                &to,
+                &youdao_app_key.unwrap_or_default(),
+                &youdao_app_secret.unwrap_or_default(),
             ),
             "openai" => translate_openai(
                 &client,
@@ -407,6 +525,50 @@ pub async fn write_text_to_clipboard(
 // ============ 翻译选中文字功能 ============
 
 static PENDING_TRANSLATE_TEXT: parking_lot::Mutex<String> = parking_lot::Mutex::new(String::new());
+
+const DEFAULT_TRANSLATE_WINDOW_WIDTH: f64 = 520.0;
+const DEFAULT_TRANSLATE_WINDOW_HEIGHT: f64 = 420.0;
+const MIN_TRANSLATE_WINDOW_WIDTH: f64 = 360.0;
+const MIN_TRANSLATE_WINDOW_HEIGHT: f64 = 300.0;
+const MAX_TRANSLATE_WINDOW_WIDTH: f64 = 1920.0;
+const MAX_TRANSLATE_WINDOW_HEIGHT: f64 = 1200.0;
+
+fn load_translate_window_size(state: &Arc<AppState>) -> (f64, f64) {
+    let settings = database::SettingsRepository::new(&state.db);
+    let width = settings
+        .get_parsed::<f64>("translate_window_width")
+        .unwrap_or(DEFAULT_TRANSLATE_WINDOW_WIDTH)
+        .clamp(MIN_TRANSLATE_WINDOW_WIDTH, MAX_TRANSLATE_WINDOW_WIDTH);
+    let height = settings
+        .get_parsed::<f64>("translate_window_height")
+        .unwrap_or(DEFAULT_TRANSLATE_WINDOW_HEIGHT)
+        .clamp(MIN_TRANSLATE_WINDOW_HEIGHT, MAX_TRANSLATE_WINDOW_HEIGHT);
+    (width, height)
+}
+
+pub(crate) fn save_translate_window_size(window: &tauri::WebviewWindow) {
+    let app = window.app_handle();
+    let Some(state) = app.try_state::<Arc<AppState>>() else {
+        return;
+    };
+    let Ok(size) = window.inner_size() else {
+        return;
+    };
+    let scale = window.scale_factor().unwrap_or(1.0).max(f64::EPSILON);
+    let width = (f64::from(size.width) / scale)
+        .round()
+        .clamp(MIN_TRANSLATE_WINDOW_WIDTH, MAX_TRANSLATE_WINDOW_WIDTH);
+    let height = (f64::from(size.height) / scale)
+        .round()
+        .clamp(MIN_TRANSLATE_WINDOW_HEIGHT, MAX_TRANSLATE_WINDOW_HEIGHT);
+    let settings = database::SettingsRepository::new(&state.db);
+    if let Err(error) = settings.set("translate_window_width", &width.to_string()) {
+        tracing::warn!("Failed to save translate window width: {error}");
+    }
+    if let Err(error) = settings.set("translate_window_height", &height.to_string()) {
+        tracing::warn!("Failed to save translate window height: {error}");
+    }
+}
 
 /// 获取系统当前选中的文字（通过模拟 Ctrl+C 读取剪贴板）
 /// 剪贴板备份：保存文本、HTML、图片、RTF 和文件，确保恢复时不丢失任何内容
@@ -633,6 +795,7 @@ pub async fn open_translate_result_window(
 
     tracing::info!("[TRANSLATE] window does not exist, creating new");
     *PENDING_TRANSLATE_TEXT.lock() = text;
+    let (window_width, window_height) = load_translate_window_size(&state);
 
     let window = tauri::WebviewWindowBuilder::new(
         &app,
@@ -640,7 +803,7 @@ pub async fn open_translate_result_window(
         tauri::WebviewUrl::App("/translate-result".into()),
     )
     .title("翻译选中文字")
-    .inner_size(520.0, 420.0)
+    .inner_size(window_width, window_height)
     .min_inner_size(360.0, 300.0)
     .decorations(false)
     .transparent(true)
@@ -683,21 +846,52 @@ pub fn is_translate_window_pinned() -> bool {
     crate::input_monitor::is_translate_window_pinned()
 }
 
+#[tauri::command]
+pub fn set_translate_shortcut_recording(active: bool) -> Result<(), String> {
+    if crate::hotkey::set_shortcut_recording(active) {
+        Ok(())
+    } else {
+        Err("SHORTCUT:RECORDING_HOOK_FAILED".to_string())
+    }
+}
+
 /// 串行化划词翻译，避免并发操作剪贴板
 static TRANSLATE_SELECTION_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
+fn translate_selection_shortcut_callback() -> crate::hotkey::ShortcutCallback {
+    std::sync::Arc::new(|app, key_state| {
+        tracing::info!("[TRANSLATE] shortcut fired, key_state={:?}", key_state);
+        // 松键后触发：避免快捷键修饰键仍按住时模拟 Ctrl+C 失败
+        if key_state == crate::hotkey::KeyState::Released {
+            tracing::info!("[TRANSLATE] key released, spawning trigger thread");
+            let app = app.clone();
+            std::thread::spawn(move || {
+                tracing::info!("[TRANSLATE] trigger thread started, acquiring lock");
+                let _guard = TRANSLATE_SELECTION_LOCK.lock();
+                tracing::info!("[TRANSLATE] lock acquired, calling trigger_translate_selection");
+                trigger_translate_selection(&app);
+                tracing::info!("[TRANSLATE] trigger_translate_selection returned");
+            });
+        }
+    })
+}
+
+fn register_translate_selection_shortcut_value(shortcut: &str) -> bool {
+    crate::hotkey::register(shortcut, translate_selection_shortcut_callback())
+}
+
 /// 注册翻译选中文字快捷键
-pub fn register_translate_selection_shortcut(app: &tauri::AppHandle) {
+pub fn register_translate_selection_shortcut(app: &tauri::AppHandle) -> bool {
     let Some(state) = app.try_state::<Arc<AppState>>() else {
-        return;
+        return false;
     };
     let settings_repo = database::SettingsRepository::new(&state.db);
 
     if !settings_repo.get_bool("plugin_translate_enabled", false) {
-        return;
+        return false;
     }
     if !settings_repo.get_bool("translate_enabled", false) {
-        return;
+        return false;
     }
 
     let enabled = settings_repo
@@ -706,7 +900,7 @@ pub fn register_translate_selection_shortcut(app: &tauri::AppHandle) {
         .flatten()
         .is_some_and(|v| v == "true");
     if !enabled {
-        return;
+        return false;
     }
 
     let shortcut_str = match settings_repo
@@ -715,30 +909,11 @@ pub fn register_translate_selection_shortcut(app: &tauri::AppHandle) {
         .flatten()
     {
         Some(s) if !s.is_empty() => s,
-        _ => return,
+        _ => return false,
     };
 
     tracing::info!("[TRANSLATE] registering shortcut: {}", shortcut_str);
-    let registered = crate::hotkey::register(
-        &shortcut_str,
-        std::sync::Arc::new(|app, key_state| {
-            tracing::info!("[TRANSLATE] shortcut fired, key_state={:?}", key_state);
-            // 松键后触发：避免快捷键修饰键仍按住时模拟 Ctrl+C 失败
-            if key_state == crate::hotkey::KeyState::Released {
-                tracing::info!("[TRANSLATE] key released, spawning trigger thread");
-                let app = app.clone();
-                std::thread::spawn(move || {
-                    tracing::info!("[TRANSLATE] trigger thread started, acquiring lock");
-                    let _guard = TRANSLATE_SELECTION_LOCK.lock();
-                    tracing::info!(
-                        "[TRANSLATE] lock acquired, calling trigger_translate_selection"
-                    );
-                    trigger_translate_selection(&app);
-                    tracing::info!("[TRANSLATE] trigger_translate_selection returned");
-                });
-            }
-        }),
-    );
+    let registered = register_translate_selection_shortcut_value(&shortcut_str);
 
     if !registered {
         tracing::warn!(
@@ -746,6 +921,7 @@ pub fn register_translate_selection_shortcut(app: &tauri::AppHandle) {
             shortcut_str
         );
     }
+    registered
 }
 
 /// 注销翻译选中文字快捷键
@@ -828,21 +1004,33 @@ pub async fn update_translate_selection_shortcut(
     app: tauri::AppHandle,
     new_shortcut: String,
 ) -> Result<(), String> {
-    unregister_translate_selection_shortcut(&app);
-
-    if new_shortcut.is_empty() {
-        return Ok(());
+    let normalized = new_shortcut.trim().to_string();
+    if !normalized.is_empty() && crate::shortcut::parse_shortcut(&normalized).is_none() {
+        return Err("SHORTCUT:INVALID_FORMAT".to_string());
     }
-
-    if !crate::shortcut_has_modifier(&new_shortcut) {
+    if !normalized.is_empty() && !crate::shortcut_has_modifier(&normalized) {
         return Err("SHORTCUT:MODIFIER_REQUIRED".to_string());
     }
 
     let state = app.state::<Arc<AppState>>();
     let settings_repo = database::SettingsRepository::new(&state.db);
-    settings_repo
-        .set("translate_selection_shortcut", &new_shortcut)
-        .map_err(|e| format!("SHORTCUT:SAVE_FAILED:{e}"))?;
+    let previous = settings_repo
+        .get("translate_selection_shortcut")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+
+    unregister_translate_selection_shortcut(&app);
+    if let Err(error) = settings_repo.set("translate_selection_shortcut", &normalized) {
+        if !previous.is_empty() {
+            let _ = register_translate_selection_shortcut_value(&previous);
+        }
+        return Err(format!("SHORTCUT:SAVE_FAILED:{error}"));
+    }
+
+    if normalized.is_empty() {
+        return Ok(());
+    }
 
     if !settings_repo.get_bool("plugin_translate_enabled", false)
         || !settings_repo.get_bool("translate_enabled", false)
@@ -855,9 +1043,66 @@ pub async fn update_translate_selection_shortcut(
         .ok()
         .flatten()
         .is_some_and(|v| v == "true");
-    if enabled {
-        register_translate_selection_shortcut(&app);
+    if enabled && !register_translate_selection_shortcut_value(&normalized) {
+        let _ = settings_repo.set("translate_selection_shortcut", &previous);
+        if !previous.is_empty() {
+            let _ = register_translate_selection_shortcut_value(&previous);
+        }
+        return Err("SHORTCUT:REGISTER_FAILED".to_string());
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        build_openai_request_body, parse_youdao_result, youdao_language, youdao_sign_input,
+    };
+
+    #[test]
+    fn openai_request_omits_unsupported_temperature_override() {
+        let body = build_openai_request_body("hello", "auto", "zh", "gpt-5.6-terra");
+        assert_eq!(body["model"], "gpt-5.6-terra");
+        assert!(body.get("temperature").is_none());
+    }
+
+    #[test]
+    fn youdao_sign_input_preserves_short_unicode_text() {
+        assert_eq!(youdao_sign_input("你好，世界"), "你好，世界");
+    }
+
+    #[test]
+    fn youdao_sign_input_truncates_by_characters() {
+        let text = "一二三四五六七八九十ABCDEFGHIJK一二三四五六七八九十";
+        let expected = format!(
+            "一二三四五六七八九十{}一二三四五六七八九十",
+            text.chars().count()
+        );
+        assert_eq!(youdao_sign_input(text), expected);
+    }
+
+    #[test]
+    fn maps_youdao_chinese_language_code() {
+        assert_eq!(youdao_language("zh"), "zh-CHS");
+        assert_eq!(youdao_language("auto"), "auto");
+    }
+
+    #[test]
+    fn parses_youdao_translation_array() {
+        let response = serde_json::json!({
+            "errorCode": "0",
+            "translation": ["Hello", "World"]
+        });
+        assert_eq!(parse_youdao_result(&response).unwrap(), "Hello\nWorld");
+    }
+
+    #[test]
+    fn surfaces_youdao_provider_error() {
+        let response = serde_json::json!({ "errorCode": "202" });
+        assert_eq!(
+            parse_youdao_result(&response).unwrap_err(),
+            "TRANSLATE:PROVIDER_ERROR:youdao:202"
+        );
+    }
 }
