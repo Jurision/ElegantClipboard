@@ -1,6 +1,6 @@
 [package]
 name = "elegant-clipboard"
-version = "0.0.0"
+version = "9.9.9"
 description = "An elegant Windows clipboard manager"
 authors = ["ASLant"]
 license = "MIT"
@@ -52,6 +52,7 @@ chrono = "0.4"
 # Hashing (fast)
 blake3 = "1"
 md5 = "0.7"
+sha2 = "0.10"
 urlencoding = "2"
 
 # High-performance locks
