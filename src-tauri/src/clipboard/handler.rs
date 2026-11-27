@@ -14,6 +14,7 @@ const DEFAULT_MAX_IMAGE_SIZE: usize = 50 * 1024 * 1024;
 const MAX_PREVIEW_LENGTH: usize = 200;
 const DEFAULT_MAX_HISTORY_COUNT: i64 = 0;
 const DEFAULT_AUTO_CLEANUP_DAYS: i64 = 30;
+const DEFAULT_MEDIA_CLEANUP_DAYS: i64 = 7;
 
 /// 通配符匹配（支持 * 和 ?，不区分大小写，O(n) 空间）
 fn wildcard_match(pattern: &str, text: &str) -> bool {
@@ -142,6 +143,7 @@ struct ProcessSettings {
     text_dedup_mode: String,
     max_history_count: i64,
     auto_cleanup_days: i64,
+    media_cleanup_days: i64,
 }
 
 /// 剪贴板变更热路径所需的设置，单次批量查询
@@ -234,6 +236,7 @@ impl ClipboardHandler {
             "text_dedup_mode",
             "max_history_count",
             "auto_cleanup_days",
+            "media_cleanup_days",
         ];
         let batch = self.settings_repo.get_batch(&keys);
 
@@ -267,12 +270,19 @@ impl ClipboardHandler {
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(DEFAULT_AUTO_CLEANUP_DAYS);
 
+        let media_cleanup_days = batch
+            .get("media_cleanup_days")
+            .and_then(|v| v.as_deref())
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(DEFAULT_MEDIA_CLEANUP_DAYS);
+
         ProcessSettings {
             max_content_size,
             dedup_strategy,
             text_dedup_mode,
             max_history_count,
             auto_cleanup_days,
+            media_cleanup_days,
         }
     }
 
@@ -529,22 +539,43 @@ impl ClipboardHandler {
             }
         }
 
-        // 自动清理超过指定天数的旧记录
+        // 自动清理超过指定天数的文本类旧记录（text / html / rtf / url）
         if settings.auto_cleanup_days > 0 {
-            match self
-                .repository
-                .delete_older_than(settings.auto_cleanup_days, group_id)
-            {
+            match self.repository.delete_older_than_by_type(
+                settings.auto_cleanup_days,
+                group_id,
+                Some("text,html,rtf,url"),
+            ) {
                 Ok((deleted, image_paths, file_payloads)) => {
                     super::cleanup_deleted_assets(&image_paths, &file_payloads);
                     if deleted > 0 {
                         info!(
-                            "Auto-cleanup: removed {} items older than {} days",
+                            "Auto-cleanup: removed {} text items older than {} days",
                             deleted, settings.auto_cleanup_days
                         );
                     }
                 }
-                Err(e) => warn!("Failed to auto-cleanup old items: {}", e),
+                Err(e) => warn!("Failed to auto-cleanup old text items: {}", e),
+            }
+        }
+
+        // 独立清理超过指定天数的图片与文件缓存（image / files）
+        if settings.media_cleanup_days > 0 {
+            match self.repository.delete_older_than_by_type(
+                settings.media_cleanup_days,
+                group_id,
+                Some("image,files"),
+            ) {
+                Ok((deleted, image_paths, file_payloads)) => {
+                    super::cleanup_deleted_assets(&image_paths, &file_payloads);
+                    if deleted > 0 {
+                        info!(
+                            "Media auto-cleanup: removed {} media/file items older than {} days",
+                            deleted, settings.media_cleanup_days
+                        );
+                    }
+                }
+                Err(e) => warn!("Failed to auto-cleanup old media items: {}", e),
             }
         }
 

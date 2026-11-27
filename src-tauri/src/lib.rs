@@ -858,6 +858,38 @@ pub fn run() {
 
             let saved_shortcut = settings_repo.get_or("global_shortcut", "Alt+C");
 
+            // 启动后 5 秒后台执行过期清理与孤儿媒体缓存回收（不阻塞首屏启动）
+            {
+                let cleanup_db = state.db.clone();
+                let cleanup_data_dir = AppConfig::load().get_data_dir();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    let srepo = database::SettingsRepository::new(&cleanup_db);
+                    let crepo = database::ClipboardRepository::new(&cleanup_db);
+                    let text_days = srepo.get_parsed::<i64>("auto_cleanup_days").unwrap_or(30);
+                    let media_days = srepo.get_parsed::<i64>("media_cleanup_days").unwrap_or(7);
+                    if text_days > 0
+                        && let Ok((d, imgs, payloads)) =
+                            crepo.delete_expired_all_groups(text_days, Some("text,html,rtf,url"))
+                    {
+                        clipboard::cleanup_deleted_assets(&imgs, &payloads);
+                        if d > 0 {
+                            tracing::info!("Startup cleanup: removed {d} expired text items");
+                        }
+                    }
+                    if media_days > 0
+                        && let Ok((d, imgs, payloads)) =
+                            crepo.delete_expired_all_groups(media_days, Some("image,files"))
+                    {
+                        clipboard::cleanup_deleted_assets(&imgs, &payloads);
+                        if d > 0 {
+                            tracing::info!("Startup cleanup: removed {d} expired media/file items");
+                        }
+                    }
+                    clipboard::cleanup_orphan_assets(&cleanup_db, &cleanup_data_dir);
+                });
+            }
+
             state.monitor.start(app.handle().clone());
             app.manage(state);
 
@@ -1152,6 +1184,7 @@ pub fn run() {
             commands::settings::get_monitor_status,
             commands::settings::optimize_database,
             commands::settings::vacuum_database,
+            commands::settings::clear_media_history,
             commands::settings::reset_settings,
             commands::settings::reset_all_data,
             commands::settings::select_folder_for_settings,

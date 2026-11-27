@@ -38,6 +38,7 @@ export interface DataSettings {
   max_content_size_kb: number;
   max_image_size_kb: number;
   auto_cleanup_days: number;
+  media_cleanup_days: number;
 }
 
 interface DataTabProps {
@@ -260,12 +261,20 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
   const [dedupStrategy, setDedupStrategy] = useState<DedupStrategy>("move_to_top");
 
   // 数据清理
-  type CleanAction = "clear_history" | "reset_settings" | "reset_all";
+  type CleanAction = "clear_media" | "clear_history" | "reset_settings" | "reset_all";
   const [cleanDialogAction, setCleanDialogAction] = useState<CleanAction | null>(null);
   const [cleanLoading, setCleanLoading] = useState(false);
   const [cleanMsg, setCleanMsg] = useState<string | null>(null);
 
   const cleanActionConfig = useMemo(() => ({
+    clear_media: {
+      title: t("settings.data.clearMediaDialogTitle"),
+      description: t("settings.data.clearMediaDesc"),
+      warning: t("settings.data.clearMediaDialogWarning"),
+      buttonText: t("settings.data.clearMediaConfirm"),
+      command: "clear_media_history",
+      needsRestart: false,
+    },
     clear_history: {
       title: t("settings.data.clearHistoryDialogTitle"),
       description: t("settings.data.clearHistoryDesc"),
@@ -499,7 +508,7 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
             }
           />
           {dataSize ? (
-            <div className="grid grid-cols-3 gap-3">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
               <div className="text-center p-2 rounded-md bg-muted-surface">
                 <p className="text-sm font-medium tabular-nums">{formatDataSize(dataSize.total_size)}</p>
                 <p className="text-xs text-muted-foreground">{t("settings.data.totalSize")}</p>
@@ -511,6 +520,10 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
               <div className="text-center p-2 rounded-md bg-muted-surface">
                 <p className="text-sm font-medium tabular-nums">{formatDataSize(dataSize.images_size)}</p>
                 <p className="text-xs text-muted-foreground">{t("common.imagesCount", { count: dataSize.images_count })}</p>
+              </div>
+              <div className="text-center p-2 rounded-md bg-muted-surface">
+                <p className="text-sm font-medium tabular-nums">{formatDataSize(dataSize.staged_size ?? 0)}</p>
+                <p className="text-xs text-muted-foreground">{t("settings.data.stagedCount", { count: dataSize.staged_count ?? 0 })}</p>
               </div>
             </div>
           ) : (
@@ -607,6 +620,22 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
             description={t("settings.data.cleanupDesc")}
           />
           <div className="space-y-3">
+            <div className="flex items-center justify-between gap-4">
+              <div className="min-w-0">
+                <p className="text-sm">{t("settings.data.clearMedia")}</p>
+                <p className="text-xs text-muted-foreground">{t("settings.data.clearMediaDesc")}</p>
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                className="shrink-0"
+                onClick={() => { setCleanMsg(null); setCleanDialogAction("clear_media"); }}
+              >
+                <Delete16Regular className="w-4 h-4 mr-1.5" />
+                {t("settings.data.clearMediaBtn")}
+              </Button>
+            </div>
+            <div className="h-px bg-border" />
             <div className="flex items-center justify-between gap-4">
               <div className="min-w-0">
                 <p className="text-sm">{t("settings.data.clearHistory")}</p>
@@ -747,6 +776,25 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
               />
               <p className="text-xs text-muted-foreground">
                 {t("settings.data.autoCleanupHint")}
+              </p>
+            </div>
+
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <Label className="text-xs">{t("settings.data.mediaAutoCleanup")}</Label>
+                <span className="text-xs font-medium tabular-nums">
+                  {settings.media_cleanup_days === 0 ? noAutoCleanupLabel : t("common.days", { count: settings.media_cleanup_days })}
+                </span>
+              </div>
+              <Slider
+                value={[settings.media_cleanup_days]}
+                onValueChange={(value) => onSettingsChange({ ...settings, media_cleanup_days: value[0] })}
+                min={0}
+                max={90}
+                step={1}
+              />
+              <p className="text-xs text-muted-foreground">
+                {t("settings.data.mediaAutoCleanupHint")}
               </p>
             </div>
           </div>

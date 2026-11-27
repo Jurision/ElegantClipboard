@@ -206,6 +206,7 @@ export function Settings() {
     max_content_size_kb: 1024,
     max_image_size_kb: 51200,
     auto_cleanup_days: 30,
+    media_cleanup_days: 7,
     auto_start: false,
     admin_launch: false,
     is_running_as_admin: false,
@@ -274,6 +275,7 @@ export function Settings() {
     settings.max_content_size_kb,
     settings.max_image_size_kb,
     settings.auto_cleanup_days,
+    settings.media_cleanup_days,
     settings.auto_start,
     settings.admin_launch,
   ]);
@@ -286,6 +288,7 @@ export function Settings() {
         maxContentSize,
         maxImageSize,
         autoCleanupDays,
+        mediaCleanupDays,
         positionMode,
         autoStart,
         adminLaunch,
@@ -301,6 +304,7 @@ export function Settings() {
         invoke<string>("get_setting", { key: "max_content_size_kb" }),
         invoke<string>("get_setting", { key: "max_image_size_kb" }),
         invoke<string>("get_setting", { key: "auto_cleanup_days" }),
+        invoke<string | null>("get_setting", { key: "media_cleanup_days" }),
         invoke<string | null>("get_setting", { key: "position_mode" }),
         invoke<boolean>("is_autostart_enabled"),
         invoke<boolean>("is_admin_launch_enabled"),
@@ -318,6 +322,7 @@ export function Settings() {
         max_content_size_kb: maxContentSize ? parseInt(maxContentSize) : 1024,
         max_image_size_kb: maxImageSize ? parseInt(maxImageSize) : 51200,
         auto_cleanup_days: autoCleanupDays ? parseInt(autoCleanupDays) : 30,
+        media_cleanup_days: mediaCleanupDays !== null && mediaCleanupDays !== "" ? parseInt(mediaCleanupDays) : 7,
         auto_start: autoStart,
         admin_launch: adminLaunch,
         is_running_as_admin: isRunningAsAdmin,
@@ -367,6 +372,10 @@ export function Settings() {
       await invoke("set_setting", {
         key: "auto_cleanup_days",
         value: settings.auto_cleanup_days.toString(),
+      });
+      await invoke("set_setting", {
+        key: "media_cleanup_days",
+        value: settings.media_cleanup_days.toString(),
       });
       if (settings.auto_start) {
         await invoke("enable_autostart");

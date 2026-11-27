@@ -51,7 +51,25 @@ const FILE_EXTRA_FORMATS: &[&str] = &[
 ];
 
 const DEFAULT_MAX_STAGE_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_TOTAL_STAGE_BYTES_PER_ITEM: u64 = 100 * 1024 * 1024;
 const MAX_EXTRA_FORMAT_BYTES: usize = 64 * 1024;
+
+/// 纯大媒体、镜像与安装包后缀：本地原文件存在时直接走原路径 CF_HDROP，避免批量复制音视频撑爆 staged 缓存。
+const SKIP_STAGE_EXTENSIONS: &[&str] = &[
+    "mp3", "flac", "wav", "ogg", "m4a", "aac", "wma", "ape", "mp4", "mkv", "mov", "avi", "webm",
+    "wmv", "flv", "m4v", "iso", "img", "vhdx", "vmdk", "zip", "7z", "rar", "tar", "gz", "xz",
+    "exe", "msi", "msix",
+];
+
+fn should_skip_staging_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            SKIP_STAGE_EXTENSIONS
+                .iter()
+                .any(|skip| ext.eq_ignore_ascii_case(skip))
+        })
+}
 
 pub fn staged_paths_from_payload(raw: Option<&str>) -> Vec<String> {
     decode_payload(raw)
@@ -176,11 +194,16 @@ pub fn build_payload(
     } else {
         DEFAULT_MAX_STAGE_BYTES
     };
-    std::fs::create_dir_all(staged_dir).ok();
+    let mut dir_created = false;
+    let mut total_staged_bytes: u64 = 0;
 
     for path in &capture.paths {
         let src = Path::new(path);
         if !src.is_file() {
+            continue;
+        }
+        if should_skip_staging_extension(src) {
+            debug!("Skip staging media/archive file {}", path);
             continue;
         }
         let Ok(meta) = std::fs::metadata(src) else {
@@ -191,11 +214,24 @@ pub fn build_payload(
             debug!("Skip staging large file {} ({} bytes)", path, size);
             continue;
         }
+        if total_staged_bytes.saturating_add(size) > MAX_TOTAL_STAGE_BYTES_PER_ITEM {
+            debug!(
+                "Skip staging {} ({} bytes): per-copy budget {} reached",
+                path, size, MAX_TOTAL_STAGE_BYTES_PER_ITEM
+            );
+            continue;
+        }
+
+        if !dir_created {
+            std::fs::create_dir_all(staged_dir).ok();
+            dir_created = true;
+        }
 
         let file_name = src.file_name().and_then(|n| n.to_str()).unwrap_or("file");
         let path_hash = &blake3::hash(path.as_bytes()).to_hex()[..8];
         let staged_path = staged_dir.join(format!("{path_hash}_{file_name}"));
         if staged_path.exists() {
+            total_staged_bytes = total_staged_bytes.saturating_add(size);
             payload.staged.push(StagedFile {
                 original: path.clone(),
                 staged: staged_path.to_string_lossy().to_string(),
@@ -204,6 +240,7 @@ pub fn build_payload(
             continue;
         }
         if std::fs::copy(src, &staged_path).is_ok() {
+            total_staged_bytes = total_staged_bytes.saturating_add(size);
             payload.staged.push(StagedFile {
                 original: path.clone(),
                 staged: staged_path.to_string_lossy().to_string(),
@@ -423,5 +460,30 @@ mod tests {
                 "D:\\staged\\b.txt".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn build_payload_skips_heavy_media_extensions_but_stages_regular_files() {
+        let base = std::env::temp_dir().join(format!("ec_stage_ext_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let mp3 = base.join("song.mp3");
+        let doc = base.join("note.txt");
+        std::fs::write(&mp3, b"audio-bytes").unwrap();
+        std::fs::write(&doc, b"hello").unwrap();
+
+        let staged_dir = base.join("staged_out");
+        let capture = FileCaptureData {
+            paths: vec![
+                mp3.to_string_lossy().to_string(),
+                doc.to_string_lossy().to_string(),
+            ],
+            hdrop_raw: None,
+            extra_formats: Vec::new(),
+        };
+        let payload = build_payload(&capture, &staged_dir, 0);
+        assert_eq!(payload.staged.len(), 1);
+        assert_eq!(payload.staged[0].original, doc.to_string_lossy().to_string());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

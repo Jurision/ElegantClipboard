@@ -864,12 +864,23 @@ impl ClipboardRepository {
         days: i64,
         group_id: Option<i64>,
     ) -> Result<(i64, Vec<String>, Vec<String>), rusqlite::Error> {
+        self.delete_older_than_by_type(days, group_id, None)
+    }
+
+    /// 按内容类型删除 N 天前的非置顶/非收藏条目（按分组），返回 (删除数, 图片路径, file_payload)
+    pub fn delete_older_than_by_type(
+        &self,
+        days: i64,
+        group_id: Option<i64>,
+        content_type: Option<&str>,
+    ) -> Result<(i64, Vec<String>, Vec<String>), rusqlite::Error> {
         let conn = self.write_conn.lock();
         let age_cond = "created_at < datetime('now', 'localtime', '-' || ? || ' days')";
 
         let image_paths = ConditionBuilder::new()
             .clearable()
             .group(group_id)
+            .content_type(content_type)
             .condition("image_path IS NOT NULL")
             .condition_with_param(age_cond, days)
             .select_strings(&conn, "SELECT image_path FROM clipboard_items", "")?;
@@ -877,6 +888,7 @@ impl ClipboardRepository {
         let file_payloads = ConditionBuilder::new()
             .clearable()
             .group(group_id)
+            .content_type(content_type)
             .condition("file_payload IS NOT NULL")
             .condition_with_param(age_cond, days)
             .select_strings(&conn, "SELECT file_payload FROM clipboard_items", "")?;
@@ -884,13 +896,73 @@ impl ClipboardRepository {
         let deleted = ConditionBuilder::new()
             .clearable()
             .group(group_id)
+            .content_type(content_type)
             .condition_with_param(age_cond, days)
             .delete_items(&conn)?;
 
         debug!(
-            "Auto-cleanup: deleted {} items older than {} days (group: {:?})",
-            deleted, days, group_id
+            "Auto-cleanup: deleted {} items older than {} days (group: {:?}, type: {:?})",
+            deleted, days, group_id, content_type
         );
+        Ok((deleted, image_paths, file_payloads))
+    }
+
+    /// 跨全部分组删除 N 天前的非置顶/非收藏条目（启动后台巡检使用）
+    pub fn delete_expired_all_groups(
+        &self,
+        days: i64,
+        content_type: Option<&str>,
+    ) -> Result<(i64, Vec<String>, Vec<String>), rusqlite::Error> {
+        let conn = self.write_conn.lock();
+        let age_cond = "created_at < datetime('now', 'localtime', '-' || ? || ' days')";
+
+        let image_paths = ConditionBuilder::new()
+            .clearable()
+            .content_type(content_type)
+            .condition("image_path IS NOT NULL")
+            .condition_with_param(age_cond, days)
+            .select_strings(&conn, "SELECT image_path FROM clipboard_items", "")?;
+
+        let file_payloads = ConditionBuilder::new()
+            .clearable()
+            .content_type(content_type)
+            .condition("file_payload IS NOT NULL")
+            .condition_with_param(age_cond, days)
+            .select_strings(&conn, "SELECT file_payload FROM clipboard_items", "")?;
+
+        let deleted = ConditionBuilder::new()
+            .clearable()
+            .content_type(content_type)
+            .condition_with_param(age_cond, days)
+            .delete_items(&conn)?;
+
+        Ok((deleted, image_paths, file_payloads))
+    }
+
+    /// 跨全部分组清理非置顶/非收藏的媒体与文件条目（保留全部文本/HTML/RTF/链接）
+    pub fn clear_clearable_media_all_groups(
+        &self,
+    ) -> Result<(i64, Vec<String>, Vec<String>), rusqlite::Error> {
+        let conn = self.write_conn.lock();
+        let media_types = Some("image,files");
+
+        let image_paths = ConditionBuilder::new()
+            .clearable()
+            .content_type(media_types)
+            .condition("image_path IS NOT NULL")
+            .select_strings(&conn, "SELECT image_path FROM clipboard_items", "")?;
+
+        let file_payloads = ConditionBuilder::new()
+            .clearable()
+            .content_type(media_types)
+            .condition("file_payload IS NOT NULL")
+            .select_strings(&conn, "SELECT file_payload FROM clipboard_items", "")?;
+
+        let deleted = ConditionBuilder::new()
+            .clearable()
+            .content_type(media_types)
+            .delete_items(&conn)?;
+
         Ok((deleted, image_paths, file_payloads))
     }
 

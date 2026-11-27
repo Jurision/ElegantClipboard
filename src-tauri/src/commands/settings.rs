@@ -189,6 +189,36 @@ pub async fn open_data_folder() -> Result<(), String> {
 
 // ============ 数据清理命令 ============
 
+/// 仅清理图片与文件缓存（保留全部文本/HTML/RTF/链接及所有置顶/收藏条目），并回收孤儿缓存文件
+#[tauri::command]
+pub async fn clear_media_history(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<i64, String> {
+    use crate::database::ClipboardRepository;
+    use tauri::Emitter;
+    use tracing::info;
+
+    let repo = ClipboardRepository::new(&state.db);
+    let (deleted, image_paths, file_payloads) = repo
+        .clear_clearable_media_all_groups()
+        .map_err(|e| e.to_string())?;
+    crate::clipboard::cleanup_deleted_assets(&image_paths, &file_payloads);
+
+    let data_dir = crate::config::AppConfig::load().get_data_dir();
+    let (orphan_imgs, orphan_staged) = crate::clipboard::cleanup_orphan_assets(&state.db, &data_dir);
+    state.db.vacuum().ok();
+
+    let _ = app.emit("clipboard-updated", 0i64);
+    info!(
+        deleted_items = deleted,
+        orphan_imgs,
+        orphan_staged,
+        "Cleared media/file cache while preserving text history"
+    );
+    Ok(deleted)
+}
+
 /// 重置所有设置为默认值（保留剪贴板数据）
 #[tauri::command]
 pub async fn reset_settings(state: State<'_, Arc<AppState>>) -> Result<(), String> {
