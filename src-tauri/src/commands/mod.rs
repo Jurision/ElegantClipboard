@@ -4,12 +4,26 @@ pub mod file_ops;
 pub mod groups;
 pub mod preview;
 pub mod settings;
+pub mod sync;
+pub mod translate;
 pub mod window;
+pub mod window_utils;
 
 use crate::clipboard::ClipboardMonitor;
 use crate::database::Database;
 use parking_lot::Mutex;
 use std::sync::Arc;
+use tauri::Emitter;
+
+/// 缓存窗口定位相关设置，避免每次 show 时读 DB
+pub struct PositionCache {
+    pub position_mode: crate::positioning::PositionMode,
+    pub persist_window_size: bool,
+    pub window_width: Option<f64>,
+    pub window_height: Option<f64>,
+    pub window_x: Option<i32>,
+    pub window_y: Option<i32>,
+}
 
 /// 应用状态：包含数据库与剪贴板监控器
 pub struct AppState {
@@ -17,6 +31,28 @@ pub struct AppState {
     pub monitor: ClipboardMonitor,
     /// 当前活动分组 ID（None = 默认分组）
     pub active_group_id: Arc<Mutex<Option<i64>>>,
+    /// 窗口定位设置缓存
+    pub position_cache: Arc<Mutex<PositionCache>>,
+}
+
+/// 粘贴音效：操作开始时通知前端
+pub(crate) fn emit_paste_sound_immediate(app: &tauri::AppHandle) {
+    let _ = app.emit("paste-sound-immediate", ());
+}
+
+/// 粘贴音效：操作成功结束时通知前端
+pub(crate) fn emit_paste_sound_success(app: &tauri::AppHandle) {
+    let _ = app.emit("paste-sound-success", ());
+}
+
+/// 模拟 Ctrl+V 并按设置触发粘贴音效（仅成功时播放）
+pub(crate) fn run_simulate_paste_with_sound(app: &tauri::AppHandle) -> Result<(), String> {
+    let result = clipboard::simulate_paste();
+    if result.is_ok() {
+        emit_paste_sound_immediate(app);
+        emit_paste_sound_success(app);
+    }
+    result
 }
 
 /// 多屏/高 DPI 下隐藏窗口后系统可能不自动还原前台窗口，导致 Ctrl+V 无接收者。
@@ -49,61 +85,72 @@ fn restore_prev_foreground_window() {
 
 /// 隐藏主窗口或还原目标窗口焦点（用于粘贴前确保目标应用在前台）。
 pub(crate) fn hide_main_window_if_not_pinned(app: &tauri::AppHandle) {
-    use tauri::{Emitter, Manager};
-
     if crate::input_monitor::is_window_pinned() {
         return;
     }
+    let app = app.clone();
+    if let Err(err) = crate::main_thread::run_on_ui_thread(&app.clone(), move || {
+        hide_main_window_if_not_pinned_inner(&app)
+    }) {
+        tracing::warn!("hide_main_window_if_not_pinned dispatch failed: {err}");
+    }
+}
 
-    // 记录是否真正隐藏过主窗，用于区分「刚关闭主窗」与「Alt+N 快捷粘贴主窗本就不可见」两种情形。
+fn hide_main_window_if_not_pinned_inner(app: &tauri::AppHandle) {
+    use tauri::Manager;
+
     let main_was_visible = match app.get_webview_window("main") {
         Some(window) if window.is_visible().unwrap_or(false) => {
-            window::save_window_size_if_enabled(app, &window);
-            let _ = window.set_focusable(false);
-            let _ = window.hide();
-            crate::keyboard_hook::set_window_state(crate::keyboard_hook::WindowState::Hidden);
-            crate::input_monitor::disable_mouse_monitoring();
-            let _ = window.emit("window-hidden", ());
+            window::hide_main_window_inner(app, &window);
             true
         }
         _ => false,
     };
 
-    // 总是清理预览窗口：避免主窗关闭与悬停倒计时竞态下残留的孤儿预览，
-    // 无法仅靠前端监听 window-hidden 事件兜底。
-    hide_preview_windows(app);
+    hide_preview_windows_inner(app);
 
-    // 仅在刚刚真正隐藏主窗时才恢复目标应用焦点（Alt+N 粘贴无需此操作）。
     #[cfg(target_os = "windows")]
     if main_was_visible {
         restore_prev_foreground_window();
     }
 }
 
+pub(crate) fn hide_preview_windows<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    if crate::main_thread::is_main_thread() {
+        hide_preview_windows_inner(app);
+        return;
+    }
+    let app = app.clone();
+    if let Err(err) =
+        crate::main_thread::run_on_ui_thread(&app.clone(), move || hide_preview_windows_inner(&app))
+    {
+        tracing::warn!("hide_preview_windows dispatch failed: {err}");
+    }
+}
+
+pub(crate) fn hide_preview_windows_inner<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    hide_image_preview_window(app);
+    hide_text_preview_window(app);
+}
+
 pub(crate) fn hide_image_preview_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    crate::commands::preview::force_hide_image_preview(app);
+    preview::force_hide_image_preview(app);
 }
 
 pub(crate) fn hide_text_preview_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    crate::commands::preview::force_hide_text_preview(app);
-}
-
-pub(crate) fn hide_preview_windows<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    hide_image_preview_window(app);
-    hide_text_preview_window(app);
+    preview::force_hide_text_preview(app);
 }
 
 /// 延迟恢复监控的发送端（全局单线程处理，避免每次粘贴都 spawn 新线程）
 static RESUME_TX: std::sync::LazyLock<std::sync::mpsc::Sender<crate::clipboard::ClipboardMonitor>> =
     std::sync::LazyLock::new(|| {
         let (tx, rx) = std::sync::mpsc::channel::<crate::clipboard::ClipboardMonitor>();
-        std::thread::Builder::new()
+        if let Err(e) = std::thread::Builder::new()
             .name("monitor-resume".into())
             .spawn(move || {
                 loop {
-                    let first = match rx.recv() {
-                        Ok(monitor) => monitor,
-                        Err(_) => return,
+                    let Ok(first) = rx.recv() else {
+                        return;
                     };
                     let mut pending = vec![first];
 
@@ -127,7 +174,9 @@ static RESUME_TX: std::sync::LazyLock<std::sync::mpsc::Sender<crate::clipboard::
                     }
                 }
             })
-            .expect("failed to spawn monitor-resume thread");
+        {
+            tracing::error!("Failed to spawn monitor-resume thread: {e}");
+        }
         tx
     });
 
@@ -153,7 +202,7 @@ pub(crate) fn open_path_in_explorer(path: &std::path::Path) -> Result<(), String
         Command::new("explorer")
             .arg(path)
             .spawn()
-            .map_err(|e| format!("Failed to open folder: {}", e))?;
+            .map_err(|e| format!("Failed to open folder: {e}"))?;
     }
     #[cfg(target_os = "macos")]
     {

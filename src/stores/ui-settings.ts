@@ -6,13 +6,14 @@ import { logError } from "@/lib/logger";
 export type ColorTheme = "default" | "emerald" | "cyan" | "system";
 export type DarkMode = "light" | "dark" | "auto";
 export type CardDensity = "compact" | "standard" | "spacious";
+export type ListLayout = "list" | "masonry";
 export type TimeFormat = "relative" | "absolute";
 export type WindowEffect = "none" | "mica" | "acrylic" | "tabbed";
 export type SoundTiming = "immediate" | "after_success";
-export type ToolbarButton = "clear" | "pin" | "batch" | "settings";
+export type ToolbarButton = "clear" | "pin" | "batch" | "settings" | "webdav-upload" | "webdav-download";
 
 export const DEFAULT_TOOLBAR_BUTTONS: ToolbarButton[] = ["clear", "batch", "pin", "settings"];
-export const MAX_TOOLBAR_BUTTONS = 5;
+export const MAX_TOOLBAR_BUTTONS = 6;
 
 const UI_SETTINGS_DB_KEY = "ui_settings_json";
 const LEGACY_UI_SETTINGS_STORAGE_KEY = "clipboard-ui-settings";
@@ -41,6 +42,7 @@ interface UISettingsData {
   searchAutoClear: boolean;
   darkMode: DarkMode;
   cardDensity: CardDensity;
+  listLayout: ListLayout;
   timeFormat: TimeFormat;
   hoverPreviewDelay: number;
   copySound: boolean;
@@ -60,6 +62,7 @@ interface UISettingsData {
   cardFontSize: number;
   previewFont: string;
   previewFontSize: number;
+  onboardingCompleted: boolean;
 }
 
 const DEFAULT_UI_SETTINGS: UISettingsData = {
@@ -69,12 +72,12 @@ const DEFAULT_UI_SETTINGS: UISettingsData = {
   showByteSize: true,
   showSourceApp: true,
   sourceAppDisplay: "both",
-  imagePreviewEnabled: false,
-  textPreviewEnabled: false,
+  imagePreviewEnabled: true,
+  textPreviewEnabled: true,
   previewUnboundedMode: false,
   previewZoomStep: 15,
   previewPosition: "auto",
-  imageAutoHeight: true,
+  imageAutoHeight: false,
   imageMaxHeight: 512,
   showImageFileName: true,
   colorTheme: "system",
@@ -85,14 +88,15 @@ const DEFAULT_UI_SETTINGS: UISettingsData = {
   searchAutoClear: true,
   darkMode: "auto",
   cardDensity: "standard",
+  listLayout: "list",
   timeFormat: "absolute",
-  hoverPreviewDelay: 500,
+  hoverPreviewDelay: 128,
   copySound: false,
   copySoundTiming: "immediate",
   pasteSound: false,
   pasteSoundTiming: "immediate",
   pasteCloseWindow: true,
-  pasteMoveToTop: false,
+  pasteMoveToTop: true,
   showCategoryFilter: true,
   showDragAreaIndicator: true,
   windowAnimation: false,
@@ -104,6 +108,7 @@ const DEFAULT_UI_SETTINGS: UISettingsData = {
   cardFontSize: 14,
   previewFont: "",
   previewFontSize: 13,
+  onboardingCompleted: false,
 };
 
 interface UISettings extends UISettingsData {
@@ -129,6 +134,7 @@ interface UISettings extends UISettingsData {
   setSearchAutoClear: (enabled: boolean) => void;
   setDarkMode: (mode: DarkMode) => void;
   setCardDensity: (density: CardDensity) => void;
+  setListLayout: (layout: ListLayout) => void;
   setTimeFormat: (format: TimeFormat) => void;
   setHoverPreviewDelay: (delay: number) => void;
   setCopySound: (enabled: boolean) => void;
@@ -148,6 +154,7 @@ interface UISettings extends UISettingsData {
   setCardFontSize: (size: number) => void;
   setPreviewFont: (font: string) => void;
   setPreviewFontSize: (size: number) => void;
+  setOnboardingCompleted: (completed: boolean) => void;
   resetFontSettings: () => void;
 }
 
@@ -176,7 +183,7 @@ function mergeUISettings(raw: unknown): UISettingsData {
     ...persisted,
     toolbarButtons: Array.isArray(persisted.toolbarButtons) && persisted.toolbarButtons.length > 0
       ? persisted.toolbarButtons.filter((button): button is ToolbarButton =>
-        ["clear", "pin", "batch", "settings"].includes(button),
+        ["clear", "pin", "batch", "settings", "webdav-upload", "webdav-download"].includes(button),
       )
       : DEFAULT_TOOLBAR_BUTTONS,
   };
@@ -273,6 +280,7 @@ export const useUISettings = create<UISettings>()((set, get) => {
     setSearchAutoClear: makeSetter("searchAutoClear"),
     setDarkMode: makeSetter("darkMode"),
     setCardDensity: makeSetter("cardDensity"),
+    setListLayout: makeSetter("listLayout"),
     setTimeFormat: makeSetter("timeFormat"),
     setHoverPreviewDelay: makeSetter("hoverPreviewDelay"),
     setCopySound: makeSetter("copySound"),
@@ -291,6 +299,7 @@ export const useUISettings = create<UISettings>()((set, get) => {
     setCardFontSize: makeSetter("cardFontSize"),
     setPreviewFont: makeSetter("previewFont"),
     setPreviewFontSize: makeSetter("previewFontSize"),
+    setOnboardingCompleted: makeSetter("onboardingCompleted"),
     resetFontSettings: () => {
       const defaults = {
         customFont: "",
@@ -340,9 +349,13 @@ export function loadUISettingsFromBackend() {
   return invoke<string | null>("get_setting", { key: UI_SETTINGS_DB_KEY })
     .then(async (value) => {
       if (value) {
-        const parsed = JSON.parse(value);
-        useUISettings.setState(mergeUISettings(parsed));
-        clearLegacyUISettings();
+        try {
+          const parsed = JSON.parse(value);
+          useUISettings.setState(mergeUISettings(parsed));
+          clearLegacyUISettings();
+        } catch (error) {
+          logError("Failed to parse UI settings:", error);
+        }
         return;
       }
 

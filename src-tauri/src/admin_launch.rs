@@ -59,7 +59,7 @@ pub fn is_running_as_admin() -> bool {
 
     unsafe {
         let mut token = Default::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token).is_err() {
             return false;
         }
         let mut elevation = TOKEN_ELEVATION::default();
@@ -67,25 +67,114 @@ pub fn is_running_as_admin() -> bool {
         let result = GetTokenInformation(
             token,
             TokenElevation,
-            Some(&mut elevation as *mut _ as *mut _),
+            Some((&raw mut elevation).cast()),
             std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut len,
+            &raw mut len,
         );
         let _ = CloseHandle(token);
         result.is_ok() && elevation.TokenIsElevated != 0
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-pub fn is_running_as_admin() -> bool {
+// ─── 自提权 ───────────────────────────────────────────────────────────────────
+
+/// 等待新的提权实例启动（轮询进程列表，最多等待 `secs` 秒）
+/// 防止计划任务 Queued 状态或 UAC 进程初始化崩溃导致应用"消失"
+#[cfg(target_os = "windows")]
+fn wait_for_new_instance(secs: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{OpenProcess, OpenProcessToken};
+
+    let Ok(exe_path) = get_exe_path() else {
+        return false;
+    };
+    let exe_name = exe_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+
+    let my_pid = std::process::id();
+
+    for _ in 0..(u64::from(secs) * 5) {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+
+        unsafe {
+            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+                continue;
+            };
+            if snapshot == INVALID_HANDLE_VALUE {
+                continue;
+            }
+
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+
+            if Process32FirstW(snapshot, &raw mut entry).is_err() {
+                let _ = CloseHandle(snapshot);
+                continue;
+            }
+
+            loop {
+                let name = String::from_utf16_lossy(
+                    &entry.szExeFile[..entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len())],
+                );
+                if name.to_lowercase() == exe_name
+                    && entry.th32ProcessID != my_pid
+                    && let Ok(h) = OpenProcess(
+                        windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
+                        false,
+                        entry.th32ProcessID,
+                    )
+                {
+                    let mut token = Default::default();
+                    if OpenProcessToken(h, TOKEN_QUERY, &raw mut token).is_ok() {
+                        let mut elevation = TOKEN_ELEVATION::default();
+                        let mut len = 0u32;
+                        let ok = GetTokenInformation(
+                            token,
+                            TokenElevation,
+                            Some((&raw mut elevation).cast()),
+                            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                            &raw mut len,
+                        );
+                        let _ = CloseHandle(token);
+                        if ok.is_ok() && elevation.TokenIsElevated != 0 {
+                            let _ = CloseHandle(h);
+                            let _ = CloseHandle(snapshot);
+                            return true;
+                        }
+                    }
+                    let _ = CloseHandle(h);
+                }
+                if Process32NextW(snapshot, &raw mut entry).is_err() {
+                    break;
+                }
+            }
+            let _ = CloseHandle(snapshot);
+        }
+    }
     false
 }
 
-// ─── 自提权 ───────────────────────────────────────────────────────────────────
-
 /// 尝试启动一个新的提权实例
 /// 优先使用计划任务（免 UAC 弹窗），失败则回退到 UAC 提示
-/// 返回 `true` 表示新实例已启动（调用方应退出）
+/// 返回 `true` 表示新实例已启动（调用方应立即退出以释放单例锁）
+///
+/// 注意：调用方必须在此函数返回 true 后**立即**退出，否则单例插件会拒绝新实例。
 #[cfg(target_os = "windows")]
 pub fn self_elevate() -> bool {
     use crate::task_scheduler;
@@ -99,91 +188,17 @@ pub fn self_elevate() -> bool {
         if wait_for_new_instance(5) {
             return true;
         }
-        tracing::warn!(
-            "Scheduled task claimed success but elevated process not detected, falling back to UAC"
-        );
+        tracing::warn!("计划任务声称成功但未检测到提权进程，回退到 UAC");
     }
 
     // 回退到 UAC 弹窗提权
     if elevate_with_uac() {
-        // ShellExecuteW "runas" 返回时进程通常已创建，但仍需验证
-        // 避免提权进程在初始化阶段崩溃导致两个实例都退出
+        // 验证新进程存活（防止初始化崩溃导致两个实例都退出）
         if wait_for_new_instance(3) {
             return true;
         }
-        tracing::warn!("UAC elevation claimed success but elevated process not detected");
+        tracing::warn!("UAC 提权声称成功但未检测到提权进程");
     }
-
-    false
-}
-
-/// 等待另一个同名进程出现（最多 `timeout_secs` 秒）
-/// 用于验证 `schtasks /Run` 是否真正启动了提权实例
-#[cfg(target_os = "windows")]
-fn wait_for_new_instance(timeout_secs: u32) -> bool {
-    let exe_name = match std::env::current_exe() {
-        Ok(p) => match p.file_name() {
-            Some(n) => n.to_string_lossy().to_lowercase(),
-            None => return false,
-        },
-        Err(_) => return false,
-    };
-    let our_pid = std::process::id();
-
-    for _ in 0..timeout_secs * 2 {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-
-        if has_other_instance(&exe_name, our_pid) {
-            return true;
-        }
-    }
-    false
-}
-
-/// 检查是否存在另一个同名进程（排除自身 PID）
-#[cfg(target_os = "windows")]
-fn has_other_instance(exe_name: &str, our_pid: u32) -> bool {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Diagnostics::ToolHelp::*;
-
-    unsafe {
-        let snapshot = match CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
-            Ok(h) => h,
-            Err(_) => return false,
-        };
-
-        let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-
-        if Process32FirstW(snapshot, &mut entry).is_ok() {
-            loop {
-                let null_pos = entry
-                    .szExeFile
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(entry.szExeFile.len());
-                let name = String::from_utf16_lossy(&entry.szExeFile[..null_pos]).to_lowercase();
-
-                if name == *exe_name && entry.th32ProcessID != our_pid {
-                    let _ = CloseHandle(snapshot);
-                    return true;
-                }
-
-                if Process32NextW(snapshot, &mut entry).is_err() {
-                    break;
-                }
-            }
-        }
-
-        let _ = CloseHandle(snapshot);
-        false
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn self_elevate() -> bool {
     false
 }
 
@@ -196,9 +211,8 @@ fn elevate_with_uac() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows::core::PCWSTR;
 
-    let exe_path = match get_exe_path() {
-        Ok(p) => p,
-        Err(_) => return false,
+    let Ok(exe_path) = get_exe_path() else {
+        return false;
     };
 
     let op: Vec<u16> = OsStr::new("runas").encode_wide().chain(Some(0)).collect();
@@ -220,22 +234,27 @@ fn elevate_with_uac() -> bool {
 
 // ─── 重启 ─────────────────────────────────────────────────────────────────────
 
-/// 重启应用
-/// 管理员模式：通过计划任务/UAC 提权启动新实例
-/// 普通模式：通过 explorer.exe 确保非提权启动
-#[cfg(target_os = "windows")]
-pub fn restart_app() -> bool {
-    if is_admin_launch_enabled() {
-        return self_elevate();
+/// 统一重启入口（托盘 / 设置 / 数据导入等共用）
+///
+/// - 普通模式，或已启用管理员启动：走 `app.restart()`；若需提权由启动阶段 `self_elevate` 处理
+/// - 当前已提权但关闭了管理员启动：同步经 explorer 降权拉起新实例，再退出（避免单实例插件拦截）
+pub fn perform_restart<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    crate::commands::window::save_main_window_placement(app);
+
+    #[cfg(target_os = "windows")]
+    if !is_admin_launch_enabled() && is_running_as_admin() {
+        // 先同步拉起降权实例，再退出当前进程
+        // ShellExecuteW 是异步的（立即返回），新进程需要时间初始化后才尝试获取单例锁
+        // 到那时当前进程已退出并释放锁，不会冲突
+        if !launch_via_explorer() {
+            tracing::error!("降权重启失败：launch_via_explorer 返回 false");
+            return;
+        }
+        app.exit(0);
+        return;
     }
 
-    // 非管理员：通过 explorer.exe 非提权启动
-    launch_via_explorer()
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn restart_app() -> bool {
-    false
+    app.restart();
 }
 
 /// 通过 explorer.exe 启动，确保新进程不继承管理员权限
@@ -247,9 +266,8 @@ fn launch_via_explorer() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     use windows::core::PCWSTR;
 
-    let exe_path = match get_exe_path() {
-        Ok(p) => p,
-        Err(_) => return false,
+    let Ok(exe_path) = get_exe_path() else {
+        return false;
     };
 
     let explorer: Vec<u16> = OsStr::new("explorer.exe")
@@ -294,6 +312,3 @@ pub fn cleanup_compat_flags() {
         let _ = key.delete_value(&exe_path);
     }
 }
-
-#[cfg(not(target_os = "windows"))]
-pub fn cleanup_compat_flags() {}

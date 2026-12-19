@@ -1,31 +1,48 @@
+use crate::clipboard::file_clipboard::{
+    item_files_all_exist, parse_file_paths, resolve_item_paths,
+};
 use crate::database::ClipboardRepository;
+use clipboard_rs::Clipboard as ClipboardTrait;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tauri::State;
 use tracing::{debug, info};
 
-use super::{
-    AppState, clipboard::simulate_paste, hide_main_window_if_not_pinned, with_paused_monitor,
-};
+use super::{AppState, hide_main_window_if_not_pinned, with_paused_monitor};
 
 // ============ 文件校验命令 ============
 
 /// 文件检查结果（存在性与是否为目录）
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, Clone)]
 pub struct FileCheckResult {
     pub exists: bool,
     pub is_dir: bool,
 }
 
 /// 并行检查文件是否存在，返回路径→结果映射。
+/// 若提供 `file_payload`，会先解析 staged 回退路径再检查。
 #[tauri::command]
 pub async fn check_files_exist(
     paths: Vec<String>,
+    file_payload: Option<String>,
 ) -> Result<HashMap<String, FileCheckResult>, String> {
     use rayon::prelude::*;
     use std::path::Path;
 
-    let result: HashMap<String, FileCheckResult> = paths
+    let resolved = if file_payload.is_some() {
+        let paths_json = serde_json::to_string(&paths).unwrap_or_default();
+        resolve_item_paths(Some(&paths_json), file_payload.as_deref())
+    } else {
+        paths.clone()
+    };
+
+    let resolved_by_original: HashMap<String, String> = paths
+        .iter()
+        .cloned()
+        .zip(resolved.iter().cloned())
+        .collect();
+
+    let result: HashMap<String, FileCheckResult> = resolved
         .par_iter()
         .map(|path| {
             let p = Path::new(path);
@@ -35,7 +52,109 @@ pub async fn check_files_exist(
         })
         .collect();
 
-    Ok(result)
+    // 以原始路径为 key 返回，便于 UI 展示
+    Ok(paths
+        .into_iter()
+        .map(|orig| {
+            let check_path = resolved_by_original
+                .get(&orig)
+                .cloned()
+                .unwrap_or(orig.clone());
+            let info = result.get(&check_path).cloned().unwrap_or(FileCheckResult {
+                exists: false,
+                is_dir: false,
+            });
+            (orig, info)
+        })
+        .collect())
+}
+
+/// 解析条目文件路径（含 staged 回退）并检查有效性
+#[derive(serde::Serialize, Clone)]
+pub struct ItemFileStatus {
+    pub all_exist: bool,
+    pub resolved_paths: Vec<String>,
+    pub checks: HashMap<String, FileCheckResult>,
+}
+
+fn build_item_file_status(item: &crate::database::ClipboardItem) -> Result<ItemFileStatus, String> {
+    use rayon::prelude::*;
+    use std::path::Path;
+
+    if item.content_type != "files" {
+        return Err("Item is not a file type".to_string());
+    }
+
+    let originals = parse_file_paths(item.file_paths.as_deref());
+    let resolved = resolve_item_paths(item.file_paths.as_deref(), item.file_payload.as_deref());
+    let all_exist = item_files_all_exist(item.file_paths.as_deref(), item.file_payload.as_deref());
+
+    let resolved_checks: HashMap<String, FileCheckResult> = resolved
+        .par_iter()
+        .map(|path| {
+            let p = Path::new(path);
+            let exists = p.exists();
+            (
+                path.clone(),
+                FileCheckResult {
+                    exists,
+                    is_dir: exists && p.is_dir(),
+                },
+            )
+        })
+        .collect();
+
+    let checks: HashMap<String, FileCheckResult> = originals
+        .into_iter()
+        .enumerate()
+        .map(|(i, orig)| {
+            let resolved_path = resolved.get(i).cloned().unwrap_or_else(|| orig.clone());
+            let info = resolved_checks
+                .get(&resolved_path)
+                .cloned()
+                .unwrap_or(FileCheckResult {
+                    exists: false,
+                    is_dir: false,
+                });
+            (orig, info)
+        })
+        .collect();
+
+    Ok(ItemFileStatus {
+        all_exist,
+        resolved_paths: resolved,
+        checks,
+    })
+}
+
+#[tauri::command]
+pub async fn get_item_file_status(
+    state: State<'_, Arc<AppState>>,
+    id: i64,
+) -> Result<ItemFileStatus, String> {
+    let repo = ClipboardRepository::new(&state.db);
+    let item = repo
+        .get_by_id(id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Item not found".to_string())?;
+    build_item_file_status(&item)
+}
+
+#[tauri::command]
+pub async fn batch_get_item_file_status(
+    state: State<'_, Arc<AppState>>,
+    ids: Vec<i64>,
+) -> Result<HashMap<i64, ItemFileStatus>, String> {
+    let repo = ClipboardRepository::new(&state.db);
+    let mut out = HashMap::new();
+    for id in ids {
+        if let Ok(Some(item)) = repo.get_by_id(id)
+            && let Ok(status) = build_item_file_status(&item)
+        {
+            out.insert(id, status);
+        }
+    }
+    Ok(out)
 }
 
 // ============ 文件操作命令 ============
@@ -55,7 +174,7 @@ pub async fn show_in_explorer(path: String) -> Result<(), String> {
         std::process::Command::new("explorer.exe")
             .args(["/select,", &path_str])
             .spawn()
-            .map_err(|e| format!("Failed to open explorer: {}", e))?;
+            .map_err(|e| format!("Failed to open explorer: {e}"))?;
     }
     #[cfg(target_os = "macos")]
     {
@@ -96,28 +215,26 @@ pub async fn paste_as_path(
         .ok_or_else(|| "Item not found".to_string())?;
 
     let paths_text = if item.content_type == "files" {
-        if let Some(ref paths_json) = item.file_paths {
-            let paths: Vec<String> = serde_json::from_str(paths_json)
-                .map_err(|e| format!("Failed to parse file paths: {}", e))?;
-            paths.join("\n")
-        } else {
+        let resolved = resolve_item_paths(item.file_paths.as_deref(), item.file_payload.as_deref());
+        if resolved.is_empty() {
             return Err("No file paths found".to_string());
         }
+        resolved.join("\n")
     } else {
         return Err("Item is not a file type".to_string());
     };
 
     with_paused_monitor(&state, || {
-        let mut clipboard =
-            arboard::Clipboard::new().map_err(|e| format!("Failed to access clipboard: {}", e))?;
+        let clipboard = clipboard_rs::ClipboardContext::new()
+            .map_err(|e| format!("Failed to access clipboard: {e}"))?;
         clipboard
-            .set_text(&paths_text)
-            .map_err(|e| format!("Failed to set clipboard text: {}", e))?;
+            .set_text(paths_text)
+            .map_err(|e| format!("Failed to set clipboard text: {e}"))?;
 
         hide_main_window_if_not_pinned(&app);
 
         std::thread::sleep(std::time::Duration::from_millis(50));
-        simulate_paste()?;
+        super::run_simulate_paste_with_sound(&app)?;
 
         debug!("Pasted file path as text for item {}", id);
         Ok(())
@@ -137,8 +254,7 @@ pub async fn save_file_as(app: tauri::AppHandle, source_path: String) -> Result<
 
     let file_name = src
         .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "file".to_string());
+        .map_or_else(|| "file".to_string(), |n| n.to_string_lossy().to_string());
 
     let dest = app
         .dialog()
@@ -147,17 +263,14 @@ pub async fn save_file_as(app: tauri::AppHandle, source_path: String) -> Result<
         .set_file_name(&file_name)
         .blocking_save_file();
 
-    match dest {
-        Some(dest_path) => {
-            let dest_str = dest_path.to_string();
-            std::fs::copy(&source_path, &dest_str).map_err(|e| format!("保存失败: {}", e))?;
-            info!("File saved: {} -> {}", source_path, dest_str);
-            Ok(true)
-        }
-        None => {
-            debug!("save_file_as: user cancelled");
-            Ok(false)
-        }
+    if let Some(dest_path) = dest {
+        let dest_str = dest_path.to_string();
+        std::fs::copy(&source_path, &dest_str).map_err(|e| format!("保存失败: {e}"))?;
+        info!("File saved: {} -> {}", source_path, dest_str);
+        Ok(true)
+    } else {
+        debug!("save_file_as: user cancelled");
+        Ok(false)
     }
 }
 
@@ -169,36 +282,46 @@ pub async fn get_data_size() -> Result<DataSizeInfo, String> {
 
     let db_size = ["clipboard.db", "clipboard.db-wal", "clipboard.db-shm"]
         .iter()
-        .map(|name| {
-            std::fs::metadata(data_dir.join(name))
-                .map(|m| m.len())
-                .unwrap_or(0)
-        })
+        .map(|name| std::fs::metadata(data_dir.join(name)).map_or(0, |m| m.len()))
         .sum::<u64>();
 
     let images_dir = data_dir.join("images");
-    let (images_size, images_count) = if images_dir.is_dir() {
-        let mut size = 0u64;
-        let mut count = 0u64;
-        if let Ok(entries) = std::fs::read_dir(&images_dir) {
-            for entry in entries.flatten() {
-                if entry.path().is_file() {
-                    size += entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    count += 1;
-                }
-            }
-        }
-        (size, count)
-    } else {
-        (0, 0)
-    };
+    let (images_size, images_count) = dir_size_and_count(&images_dir);
+    let staged_dir = data_dir.join("staged");
+    let (staged_size, staged_count) = dir_size_and_count(&staged_dir);
 
     Ok(DataSizeInfo {
         db_size,
         images_size,
         images_count,
-        total_size: db_size + images_size,
+        staged_size,
+        staged_count,
+        total_size: db_size + images_size + staged_size,
     })
+}
+
+fn dir_size_and_count(dir: &std::path::Path) -> (u64, u64) {
+    if !dir.is_dir() {
+        return (0, 0);
+    }
+    let mut size = 0u64;
+    let mut count = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file() {
+                size += entry.metadata().map_or(0, |m| m.len());
+                count += 1;
+            }
+        }
+    }
+    (size, count)
 }
 
 #[derive(serde::Serialize)]
@@ -206,6 +329,8 @@ pub struct DataSizeInfo {
     pub db_size: u64,
     pub images_size: u64,
     pub images_count: u64,
+    pub staged_size: u64,
+    pub staged_count: u64,
     pub total_size: u64,
 }
 
@@ -216,14 +341,15 @@ pub async fn get_file_details(path: String) -> Result<FileDetails, String> {
     use std::path::Path;
 
     let path = Path::new(&path);
-    let metadata = fs::metadata(path).map_err(|e| format!("Failed to get file metadata: {}", e))?;
+    let metadata = fs::metadata(path).map_err(|e| format!("Failed to get file metadata: {e}"))?;
 
     let file_type = if metadata.is_dir() {
         "folder".to_string()
     } else if metadata.is_file() {
-        path.extension()
-            .map(|e| e.to_string_lossy().to_uppercase())
-            .unwrap_or_else(|| "FILE".to_string())
+        path.extension().map_or_else(
+            || "FILE".to_string(),
+            |e| e.to_string_lossy().to_uppercase(),
+        )
     } else {
         "unknown".to_string()
     };

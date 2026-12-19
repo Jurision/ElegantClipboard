@@ -10,11 +10,15 @@ import {
   Add16Regular,
   ChevronDown16Regular,
   MultiselectLtr16Regular,
+  CloudArrowUp16Regular,
+  CloudArrowDown16Regular,
 } from "@fluentui/react-icons";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import debounce from "lodash.debounce";
+import { useShallow } from "zustand/react/shallow";
 import { ClipboardList } from "@/components/ClipboardList";
+import { Onboarding } from "@/components/Onboarding";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -30,16 +34,18 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { useInputFocus, focusWindowImmediately } from "@/hooks/useInputFocus";
-import { GROUPS } from "@/lib/constants";
+import { useInputFocus, focusWindowImmediately, releaseWebViewFocus } from "@/hooks/useInputFocus";
+import { useWebDAVAvailable } from "@/hooks/useWebDAVAvailable";
+import { useTranslation } from "@/i18n";
+import { GROUP_VALUES, getGroups } from "@/lib/constants";
 import { logError } from "@/lib/logger";
-import { initTheme } from "@/lib/theme-applier";
 import { cn } from "@/lib/utils";
+import { filterToolbarButtonsForWebDAV } from "@/lib/webdav-availability";
 import { useClipboardStore } from "@/stores/clipboard";
 import { useGroupStore } from "@/stores/groups";
 import type { Group } from "@/stores/groups";
 import type { ToolbarButton } from "@/stores/ui-settings";
-import { loadUISettingsFromBackend, useUISettings } from "@/stores/ui-settings";
+import { useUISettings } from "@/stores/ui-settings";
 
 /** 关闭已打开的弹出层 */
 function dismissOverlays(): boolean {
@@ -54,6 +60,8 @@ function dismissOverlays(): boolean {
 }
 
 function App() {
+  const { t, locale } = useTranslation();
+  const categoryGroups = useMemo(() => getGroups(), [locale]);
   const [clearDialogOpen, setClearDialogOpen] = useState(false);
   const [isPinned, setIsPinned] = useState(false);
   // 分组对话框状态
@@ -65,12 +73,27 @@ function App() {
   const [deleteGroupDialogOpen, setDeleteGroupDialogOpen] = useState(false);
   const [deleteGroupTarget, setDeleteGroupTarget] = useState<Group | null>(null);
 
-  const { searchQuery, selectedGroup, selectedGroupId, setSearchQuery, setSelectedGroup, setSelectedGroupId, fetchItems, clearHistory, refresh, resetView } = useClipboardStore();
+  const { searchQuery, selectedGroup, selectedGroupId, setSearchQuery, setSelectedGroup, setSelectedGroupId, fetchItems, clearHistory, refresh, resetView, itemCount } = useClipboardStore(
+    useShallow((s) => ({
+      searchQuery: s.searchQuery,
+      selectedGroup: s.selectedGroup,
+      selectedGroupId: s.selectedGroupId,
+      setSearchQuery: s.setSearchQuery,
+      setSelectedGroup: s.setSelectedGroup,
+      setSelectedGroupId: s.setSelectedGroupId,
+      fetchItems: s.fetchItems,
+      clearHistory: s.clearHistory,
+      refresh: s.refresh,
+      resetView: s.resetView,
+      itemCount: s.items.length,
+    })),
+  );
   const batchMode = useClipboardStore((s) => s.batchMode);
   const selectedIds = useClipboardStore((s) => s.selectedIds);
   const setBatchMode = useClipboardStore((s) => s.setBatchMode);
   const batchDelete = useClipboardStore((s) => s.batchDelete);
   const [batchDeleteDialogOpen, setBatchDeleteDialogOpen] = useState(false);
+  const [webdavSyncing, setWebdavSyncing] = useState(false);
   const { groups, fetchGroups, createGroup, renameGroup, deleteGroup } = useGroupStore();
   const autoResetState = useUISettings((s) => s.autoResetState);
   const searchAutoFocus = useUISettings((s) => s.searchAutoFocus);
@@ -78,7 +101,14 @@ function App() {
   const cardDensity = useUISettings((s) => s.cardDensity);
   const showCategoryFilter = useUISettings((s) => s.showCategoryFilter);
   const toolbarButtons = useUISettings((s) => s.toolbarButtons);
+  const webdavAvailable = useWebDAVAvailable();
+  const visibleToolbarButtons = useMemo(
+    () => filterToolbarButtonsForWebDAV(toolbarButtons, webdavAvailable),
+    [toolbarButtons, webdavAvailable],
+  );
   const windowAnimation = useUISettings((s) => s.windowAnimation);
+  const onboardingCompleted = useUISettings((s) => s.onboardingCompleted);
+  const setOnboardingCompleted = useUISettings((s) => s.setOnboardingCompleted);
   const inputRef = useInputFocus<HTMLInputElement>();
   // 追踪窗口隐藏期间是否有剪贴板变化
   const clipboardDirtyRef = useRef(false);
@@ -93,10 +123,6 @@ function App() {
   // 分组对话框输入框 ref（Tauri WebView 中 autoFocus 不稳定）
   const createInputRef = useRef<HTMLInputElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    void initTheme();
-  }, []);
 
   // 初次加载时获取自定义分组
   useEffect(() => {
@@ -146,7 +172,7 @@ function App() {
 
   // 更新滑动指示器（始终跟踪类型筛选，与分组无关）
   const updateIndicator = useCallback(() => {
-    const idx = GROUPS.findIndex((g) => g.value === selectedGroup);
+    const idx = GROUP_VALUES.findIndex((g) => g.value === selectedGroup);
     const el = segmentRefs.current[idx];
     if (el) {
       setSegmentIndicator({ left: el.offsetLeft, width: el.offsetWidth });
@@ -238,11 +264,12 @@ function App() {
   }, []);
 
   // 窗口显示时按需刷新数据
+  // NOTE: refresh/fetchItems/setSearchQuery 均来自 zustand store，引用稳定，不会引起 effect 重执行
   useEffect(() => {
     const unlisten = listen("window-shown", () => {
       setWindowVisible(true);
-      // 重新读取设置（可能在设置窗口中更改）
-      void loadUISettingsFromBackend();
+      // loadUISettingsFromBackend 和 loadSettings 已通过 SYNC_EVENT 自动同步，
+      // 不需要在 window-shown 时重复 IPC 调用
       if (searchAutoClear) {
         setSearchQuery("");
         fetchItems({ search: "" });
@@ -269,6 +296,7 @@ function App() {
   // 窗口隐藏时关闭弹出层并可选重置状态
   useEffect(() => {
     const unlisten = listen("window-hidden", () => {
+      releaseWebViewFocus();
       setWindowVisible(false);
       dismissOverlays();
       setGroupDropdownOpen(false);
@@ -284,6 +312,11 @@ function App() {
 
   // ESC 键处理（后端钩子 + DOM 双通道）
   const handleEscape = useCallback(async () => {
+    // 先关闭新手引导
+    if (!onboardingCompleted) {
+      setOnboardingCompleted(true);
+      return;
+    }
     if (dismissOverlays()) return;
     if (useClipboardStore.getState().batchMode) {
       setBatchMode(false);
@@ -294,7 +327,7 @@ function App() {
     } catch (error) {
       logError("Failed to hide window:", error);
     }
-  }, [setBatchMode]);
+  }, [setBatchMode, onboardingCompleted, setOnboardingCompleted]);
 
   // 通道1：后端键盘钩子
   useEffect(() => {
@@ -314,7 +347,7 @@ function App() {
     return () => document.removeEventListener("keydown", onKeyDown);
   }, [handleEscape]);
 
-  // 防抖搜索
+  // 防抖搜索（fetchItems 是 zustand store 方法，引用稳定，debounce 实例仅创建一次）
   const debouncedSearch = useMemo(
     () => debounce(() => {
       fetchItems();
@@ -337,16 +370,16 @@ function App() {
 
   const clearScopeText = useMemo(() => {
     if (selectedGroup === "text,html,rtf") {
-      return "确定要清空当前分组内所有文本历史记录吗？此操作不可撤销。";
+      return t("app.clearHistoryConfirmText");
     }
-    if (selectedGroup === "image,files") {
-      return "确定要清空当前分组内所有其它历史记录吗？此操作不可撤销。";
+    if (selectedGroup === "image,files,url") {
+      return t("app.clearHistoryConfirmOther");
     }
     if (selectedGroup === "__favorites__") {
-      return "收藏视图下不支持清空操作。收藏项受保护，请在设置中使用“删除所有数据”进行全量删除。";
+      return t("app.clearHistoryFavoritesBlocked");
     }
-    return "确定要清空当前分组内所有非置顶、非收藏的历史记录吗？此操作不可撤销。";
-  }, [selectedGroup]);
+    return t("app.clearHistoryConfirmAll");
+  }, [selectedGroup, t]);
 
   const handleClearHistory = async () => {
     if (selectedGroup === "__favorites__") {
@@ -374,6 +407,31 @@ function App() {
       logError("Failed to toggle pinned state:", error);
     }
   };
+  const handleWebdavUpload = async () => {
+    setWebdavSyncing(true);
+    try {
+      const msg = await invoke<string>("webdav_upload");
+      await refresh();
+      logError("WebDAV upload:", msg);
+    } catch (error) {
+      logError("WebDAV upload failed:", error);
+    } finally {
+      setWebdavSyncing(false);
+    }
+  };
+
+  const handleWebdavDownload = async () => {
+    setWebdavSyncing(true);
+    try {
+      const msg = await invoke<string>("webdav_download");
+      await refresh();
+      logError("WebDAV download:", msg);
+    } catch (error) {
+      logError("WebDAV download failed:", error);
+    } finally {
+      setWebdavSyncing(false);
+    }
+  };
 
   const renderToolbarButton = useCallback((id: ToolbarButton) => {
     switch (id) {
@@ -383,12 +441,12 @@ function App() {
             <TooltipTrigger asChild>
               <button
                 onClick={() => setClearDialogOpen(true)}
-                className="w-7 h-7 flex items-center justify-center text-muted-foreground hover:bg-accent hover:text-accent-foreground rounded transition-colors"
+                className="interactive-surface w-7 h-7 p-1 flex items-center justify-center text-muted-foreground hover:bg-accent hover:text-accent-foreground rounded-md transition-surface"
               >
                 <Delete16Regular className="w-4 h-4" />
               </button>
             </TooltipTrigger>
-            <TooltipContent>清空历史</TooltipContent>
+            <TooltipContent>{t("toolbar.clearHistory")}</TooltipContent>
           </Tooltip>
         );
       case "pin":
@@ -397,9 +455,9 @@ function App() {
             <TooltipTrigger asChild>
               <button
                 onClick={togglePinned}
-                className={`w-7 h-7 flex items-center justify-center rounded transition-colors ${
+                className={`interactive-surface w-7 h-7 p-1 flex items-center justify-center rounded-md transition-surface ${
                   isPinned
-                    ? "text-primary bg-primary/10"
+                    ? "text-primary bg-primary-subtle"
                     : "text-muted-foreground hover:bg-accent hover:text-accent-foreground"
                 }`}
               >
@@ -410,7 +468,7 @@ function App() {
                 )}
               </button>
             </TooltipTrigger>
-            <TooltipContent>{isPinned ? "解除锁定" : "锁定窗口"}</TooltipContent>
+            <TooltipContent>{isPinned ? t("toolbar.unpinWindow") : t("toolbar.pinWindow")}</TooltipContent>
           </Tooltip>
         );
       case "batch":
@@ -419,16 +477,16 @@ function App() {
             <TooltipTrigger asChild>
               <button
                 onClick={() => setBatchMode(!batchMode)}
-                className={`w-7 h-7 flex items-center justify-center rounded transition-colors ${
+                className={`interactive-surface w-7 h-7 p-1 flex items-center justify-center rounded-md transition-surface ${
                   batchMode
-                    ? "text-primary bg-primary/10"
+                    ? "text-primary bg-primary-subtle"
                     : "text-muted-foreground hover:bg-accent hover:text-accent-foreground"
                 }`}
               >
                 <MultiselectLtr16Regular className="w-4 h-4" />
               </button>
             </TooltipTrigger>
-            <TooltipContent>{batchMode ? "退出批量选择" : "批量选择"}</TooltipContent>
+            <TooltipContent>{batchMode ? t("toolbar.exitBatchSelect") : t("toolbar.batchSelect")}</TooltipContent>
           </Tooltip>
         );
       case "settings":
@@ -437,21 +495,51 @@ function App() {
             <TooltipTrigger asChild>
               <button
                 onClick={openSettings}
-                className="w-7 h-7 flex items-center justify-center text-muted-foreground hover:bg-accent hover:text-accent-foreground rounded transition-colors"
+                className="interactive-surface w-7 h-7 p-1 flex items-center justify-center text-muted-foreground hover:bg-accent hover:text-accent-foreground rounded-md transition-surface"
               >
                 <Settings16Regular className="w-4 h-4" />
               </button>
             </TooltipTrigger>
-            <TooltipContent>设置</TooltipContent>
+            <TooltipContent>{t("toolbar.settings")}</TooltipContent>
+          </Tooltip>
+        );
+      case "webdav-upload":
+        return (
+          <Tooltip key={id}>
+            <TooltipTrigger asChild>
+              <button
+                onClick={handleWebdavUpload}
+                disabled={webdavSyncing}
+                className="interactive-surface w-7 h-7 p-1 flex items-center justify-center text-muted-foreground hover:bg-accent hover:text-accent-foreground rounded-md transition-surface disabled:opacity-40"
+              >
+                <CloudArrowUp16Regular className="w-4 h-4" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>{t("toolbar.webdavUpload")}</TooltipContent>
+          </Tooltip>
+        );
+      case "webdav-download":
+        return (
+          <Tooltip key={id}>
+            <TooltipTrigger asChild>
+              <button
+                onClick={handleWebdavDownload}
+                disabled={webdavSyncing}
+                className="interactive-surface w-7 h-7 p-1 flex items-center justify-center text-muted-foreground hover:bg-accent hover:text-accent-foreground rounded-md transition-surface disabled:opacity-40"
+              >
+                <CloudArrowDown16Regular className="w-4 h-4" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>{t("toolbar.webdavDownload")}</TooltipContent>
           </Tooltip>
         );
       default:
         return null;
     }
-  }, [isPinned, openSettings, togglePinned, batchMode, setBatchMode]);
+  }, [isPinned, openSettings, togglePinned, batchMode, setBatchMode, webdavSyncing, t]);
 
   return (
-    <div className={cn("h-screen flex flex-col bg-muted/40 overflow-hidden", windowAnimation && windowVisible === true && "window-enter", windowAnimation && windowVisible === false && "window-hidden")}>
+    <div className={cn("h-screen flex flex-col bg-page-shell overflow-hidden", windowAnimation && windowVisible === true && "window-enter", windowAnimation && windowVisible === false && "window-hidden")}>
       {/* 顶栏：搜索 + 操作 */}
       <div
         className="flex items-center gap-2 px-2 pt-2 pb-0.5 shrink-0 select-none"
@@ -463,15 +551,20 @@ function App() {
           <Input
             ref={inputRef}
             type="text"
-            placeholder="搜索剪贴板..."
+            placeholder={t("app.searchPlaceholder")}
             value={searchQuery}
             onChange={handleSearchChange}
-            className={cn("pl-9 h-9 text-sm bg-background border shadow-sm", searchQuery && "pr-8")}
+            className={cn("pl-9 h-9 text-sm bg-background border elevation-control", searchQuery && "pr-14")}
           />
+          {searchQuery && (
+            <div className="absolute right-8 top-1/2 -translate-y-1/2 flex items-center gap-1 z-10 pointer-events-none">
+              <span className="text-xs text-muted-foreground tabular-nums">{t("app.searchResultCount", { count: itemCount })}</span>
+            </div>
+          )}
           {searchQuery && (
             <button
               onClick={() => { setSearchQuery(""); fetchItems({ search: "" }); }}
-              className="absolute right-2 top-1/2 -translate-y-1/2 w-5 h-5 flex items-center justify-center text-muted-foreground hover:text-foreground rounded-sm transition-colors z-10"
+              className="absolute right-2 top-1/2 -translate-y-1/2 w-5 h-5 flex items-center justify-center text-muted-foreground hover:text-foreground rounded-md transition-surface z-10"
             >
               <Dismiss16Regular className="w-3.5 h-3.5" />
             </button>
@@ -479,22 +572,22 @@ function App() {
         </div>
 
         {/* 操作按钮 */}
-        {toolbarButtons.length > 0 && (
+        {visibleToolbarButtons.length > 0 && (
           <div 
-            className="flex items-center gap-0.5 h-9 px-1 bg-background border rounded-md shadow-sm" 
+            className="flex items-center gap-0.5 h-9 px-1 bg-background border rounded-md elevation-control" 
             style={{ WebkitAppRegion: 'no-drag', pointerEvents: suppressTooltips ? 'none' : undefined } as React.CSSProperties}
           >
-            {toolbarButtons.map((btn) => renderToolbarButton(btn))}
+            {visibleToolbarButtons.map((btn) => renderToolbarButton(btn))}
           </div>
         )}
       </div>
 
       {/* 批量操作栏 */}
       {batchMode && (
-        <div className="shrink-0 flex items-center justify-between px-3 py-1.5 bg-primary/5 border-b border-primary/20">
+        <div className="shrink-0 flex items-center justify-between px-3 py-1.5 bg-primary-faint border-b border-primary-subtle">
           <span className="text-xs text-muted-foreground">
-            已选择 <span className="font-medium text-foreground">{selectedIds.size}</span> 项
-            <span className="ml-1.5 text-muted-foreground/60">Shift 连选</span>
+            {t("app.batchSelected", { count: selectedIds.size })}
+            <span className="ml-1.5 text-muted-foreground/60">{t("app.batchShiftHint")}</span>
           </span>
           <div className="flex items-center gap-1">
             <button
@@ -507,22 +600,22 @@ function App() {
                 }
               }}
               disabled={selectedIds.size < 2}
-              className="text-xs px-2 py-1 rounded bg-primary/10 text-primary hover:bg-primary/20 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+              className="text-xs px-2 py-1 rounded-md bg-primary-subtle text-primary hover:bg-primary-subtle-hover transition-surface disabled:opacity-40 disabled:cursor-not-allowed"
             >
-              合并粘贴
+              {t("app.batchMergePaste")}
             </button>
             <button
               onClick={() => setBatchDeleteDialogOpen(true)}
               disabled={selectedIds.size === 0}
-              className="text-xs px-2 py-1 rounded bg-destructive/10 text-destructive hover:bg-destructive/20 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+              className="text-xs px-2 py-1 rounded-md bg-destructive-subtle text-destructive hover:bg-destructive-subtle-hover transition-surface disabled:opacity-40 disabled:cursor-not-allowed"
             >
-              删除
+              {t("common.delete")}
             </button>
             <button
               onClick={() => setBatchMode(false)}
-              className="text-xs px-2 py-1 rounded hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
+              className="text-xs px-2 py-1 rounded-md hover:bg-accent transition-surface text-muted-foreground hover:text-foreground"
             >
-              取消
+              {t("common.cancel")}
             </button>
           </div>
         </div>
@@ -536,14 +629,14 @@ function App() {
       {/* 底部分组选择 */}
       {showCategoryFilter && (
         <div className="shrink-0 px-2 pb-2 pt-1 select-none">
-          {/* 整个底标2区共用一个 bg-muted rounded-lg 容器 */}
+          {/* 整个底栏2区共用一个 bg-muted rounded-md 容器 */}
           <div
             ref={segmentContainerRef}
-            className="relative flex items-center h-8 p-0.5 bg-muted rounded-lg"
+            className="relative flex items-center h-8 p-0.5 bg-muted rounded-md"
           >
             {/* 滑动指示器 */}
             <div
-              className="absolute left-0 top-0.5 h-[calc(100%-4px)] rounded-md bg-background shadow-sm will-change-transform transition-[transform,width,opacity] duration-200 ease-out"
+              className="absolute left-0 top-0.5 h-[calc(100%-4px)] rounded-md bg-background elevation-control will-change-transform transition-[transform,width,opacity] duration-200 ease-out"
               style={{
                 transform: `translateX(${segmentIndicator.left}px)`,
                 width: segmentIndicator.width,
@@ -552,13 +645,13 @@ function App() {
             />
 
             {/* 类型 tabs */}
-            {GROUPS.map((g, i) => (
+            {categoryGroups.map((g, i) => (
               <button
                 key={g.label}
                 ref={(el) => { segmentRefs.current[i] = el; }}
                 onClick={() => setSelectedGroup(g.value)}
                 className={cn(
-                  "relative z-1 flex-1 h-full rounded-md text-xs font-medium transition-colors duration-200",
+                  "relative z-1 flex-1 h-full rounded-md text-xs font-medium transition-surface",
                   selectedGroup === g.value
                     ? "text-foreground"
                     : "text-muted-foreground hover:text-foreground",
@@ -575,12 +668,12 @@ function App() {
             <div ref={groupDropdownRef} className="relative z-1 shrink-0">
               <button
                 onClick={() => setGroupDropdownOpen((o) => !o)}
-                className="h-7 flex items-center gap-1 px-2 rounded-md bg-background shadow-sm text-xs font-medium text-foreground transition-all duration-200"
+                className="h-7 flex items-center gap-1 px-2 rounded-md bg-background elevation-control text-xs font-medium text-foreground transition-surface"
               >
                 <span className="max-w-[80px] truncate">
                   {selectedGroupId === null
-                    ? '默认'
-                    : (groups.find((g) => g.id === selectedGroupId)?.name ?? '默认')}
+                    ? t("groups.defaultGroup")
+                    : (groups.find((g) => g.id === selectedGroupId)?.name ?? t("groups.defaultGroup"))}
                 </span>
                 <ChevronDown16Regular
                   className={cn("w-3 h-3 transition-transform duration-150", groupDropdownOpen && "-rotate-180")}
@@ -589,16 +682,16 @@ function App() {
 
               {/* 下拉面板 */}
               {groupDropdownOpen && (
-                <div className="absolute bottom-full right-0 mb-1 z-50 min-w-[160px] rounded-md border bg-popover p-1 shadow-md">
+                <div className="absolute bottom-full right-0 mb-1 z-50 min-w-[160px] rounded-md border bg-popover p-1 elevation-floating">
                   {/* 默认选项 */}
                   <div
                     onClick={() => { setSelectedGroupId(null); setGroupDropdownOpen(false); }}
                     className={cn(
-                      "flex items-center gap-2 rounded-sm px-2 py-1.5 text-xs cursor-default hover:bg-accent hover:text-accent-foreground",
+                      "flex items-center gap-2 rounded-md px-2 py-1.5 text-xs cursor-default hover:bg-accent hover:text-accent-foreground",
                       selectedGroupId === null && "bg-accent/50 text-foreground"
                     )}
                   >
-                    <span>默认</span>
+                    <span>{t("groups.defaultGroup")}</span>
                   </div>
 
                   {/* 自定义分组列表 */}
@@ -611,7 +704,7 @@ function App() {
                             key={g.id}
                             onClick={() => { setSelectedGroupId(g.id); setGroupDropdownOpen(false); }}
                             className={cn(
-                              "flex items-center gap-2 rounded-sm px-2 py-1.5 text-xs cursor-default hover:bg-accent hover:text-accent-foreground group/row",
+                              "flex items-center gap-2 rounded-md px-2 py-1.5 text-xs cursor-default hover:bg-accent hover:text-accent-foreground group/row",
                               selectedGroupId === g.id && "bg-accent/50 text-foreground"
                             )}
                           >
@@ -622,13 +715,13 @@ function App() {
                             >
                               <button
                                 onClick={() => { openRenameDialog(g); setGroupDropdownOpen(false); }}
-                                className="w-5 h-5 flex items-center justify-center rounded hover:bg-muted"
+                                className="w-5 h-5 flex items-center justify-center rounded-md hover:bg-muted"
                               >
                                 <Edit16Regular className="w-3 h-3" />
                               </button>
                               <button
                                 onClick={() => { requestDeleteGroup(g); setGroupDropdownOpen(false); }}
-                                className="w-5 h-5 flex items-center justify-center rounded hover:bg-muted text-destructive"
+                                className="w-5 h-5 flex items-center justify-center rounded-md hover:bg-muted text-destructive"
                               >
                                 <Delete16Regular className="w-3 h-3" />
                               </button>
@@ -642,10 +735,10 @@ function App() {
                   <div className="-mx-1 my-1 h-px bg-border" />
                   <div
                     onClick={() => { setCreateDialogOpen(true); setGroupDropdownOpen(false); }}
-                    className="flex items-center gap-2 rounded-sm px-2 py-1.5 text-xs cursor-default hover:bg-accent hover:text-accent-foreground"
+                    className="flex items-center gap-2 rounded-md px-2 py-1.5 text-xs cursor-default hover:bg-accent hover:text-accent-foreground"
                   >
                     <Add16Regular className="w-3.5 h-3.5" />
-                    新建分组
+                    {t("groups.createGroup")}
                   </div>
                 </div>
               )}
@@ -658,14 +751,14 @@ function App() {
       <Dialog open={batchDeleteDialogOpen} onOpenChange={setBatchDeleteDialogOpen}>
         <DialogContent showCloseButton={false}>
           <DialogHeader className="text-left">
-            <DialogTitle>批量删除</DialogTitle>
+            <DialogTitle>{t("app.batchDeleteTitle")}</DialogTitle>
             <DialogDescription className="text-left">
-              确定要删除选中的 {selectedIds.size} 条记录吗？此操作不可撤销。
+              {t("app.batchDeleteDescription", { count: selectedIds.size })}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
             <Button variant="outline" onClick={() => setBatchDeleteDialogOpen(false)}>
-              取消
+              {t("common.cancel")}
             </Button>
             <Button
               variant="destructive"
@@ -674,7 +767,7 @@ function App() {
                 await batchDelete();
               }}
             >
-              删除
+              {t("common.delete")}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -684,21 +777,21 @@ function App() {
       <Dialog open={clearDialogOpen} onOpenChange={setClearDialogOpen}>
         <DialogContent showCloseButton={false}>
           <DialogHeader className="text-left">
-            <DialogTitle>清空历史记录</DialogTitle>
+            <DialogTitle>{t("app.clearHistoryTitle")}</DialogTitle>
             <DialogDescription className="text-left">
               {clearScopeText}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
             <Button variant="outline" onClick={() => setClearDialogOpen(false)}>
-              取消
+              {t("common.cancel")}
             </Button>
             <Button
               variant="destructive"
               onClick={handleClearHistory}
               disabled={selectedGroup === "__favorites__"}
             >
-              清空
+              {t("common.clear")}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -711,18 +804,18 @@ function App() {
       }}>
         <DialogContent showCloseButton={false}>
           <DialogHeader className="text-left">
-            <DialogTitle>新建分组</DialogTitle>
+            <DialogTitle>{t("groups.createGroup")}</DialogTitle>
           </DialogHeader>
           <Input
             ref={createInputRef}
-            placeholder="分组名称"
+            placeholder={t("groups.groupNamePlaceholder")}
             value={createName}
             onChange={(e) => setCreateName(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Enter') handleCreateGroup(); }}
           />
           <DialogFooter>
-            <Button variant="outline" onClick={() => setCreateDialogOpen(false)}>取消</Button>
-            <Button onClick={handleCreateGroup} disabled={!createName.trim()}>创建</Button>
+            <Button variant="outline" onClick={() => setCreateDialogOpen(false)}>{t("common.cancel")}</Button>
+            <Button onClick={handleCreateGroup} disabled={!createName.trim()}>{t("common.create")}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -734,18 +827,18 @@ function App() {
       }}>
         <DialogContent showCloseButton={false}>
           <DialogHeader className="text-left">
-            <DialogTitle>编辑分组</DialogTitle>
+            <DialogTitle>{t("groups.editGroup")}</DialogTitle>
           </DialogHeader>
           <Input
             ref={renameInputRef}
-            placeholder="分组名称"
+            placeholder={t("groups.groupNamePlaceholder")}
             value={renameName}
             onChange={(e) => setRenameName(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Enter') handleRenameGroup(); }}
           />
           <DialogFooter>
-            <Button variant="outline" onClick={() => setRenameDialogOpen(false)}>取消</Button>
-            <Button onClick={handleRenameGroup} disabled={!renameName.trim()}>确定</Button>
+            <Button variant="outline" onClick={() => setRenameDialogOpen(false)}>{t("common.cancel")}</Button>
+            <Button onClick={handleRenameGroup} disabled={!renameName.trim()}>{t("common.confirm")}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -757,27 +850,32 @@ function App() {
       }}>
         <DialogContent showCloseButton={false}>
           <DialogHeader className="text-left">
-            <DialogTitle>删除分组</DialogTitle>
+            <DialogTitle>{t("groups.deleteGroup")}</DialogTitle>
             <DialogDescription className="text-left">
-              确定要删除分组“{deleteGroupTarget?.name ?? ""}”吗？该分组下的所有剪贴板记录将被同时删除（不可撤销）。
+              {t("groups.deleteGroupConfirm", { name: deleteGroupTarget?.name ?? "" })}
               {typeof deleteGroupTarget?.item_count === "number" && (
                 <>
                   <br />
-                  当前分组条目数：{deleteGroupTarget.item_count}
+                  {t("groups.deleteGroupItemCount", { count: deleteGroupTarget.item_count })}
                 </>
               )}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
             <Button variant="outline" onClick={() => setDeleteGroupDialogOpen(false)}>
-              取消
+              {t("common.cancel")}
             </Button>
             <Button variant="destructive" onClick={confirmDeleteGroup} disabled={!deleteGroupTarget}>
-              删除
+              {t("common.delete")}
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* 新手引导 */}
+      {!onboardingCompleted && (
+        <Onboarding onComplete={() => setOnboardingCompleted(true)} />
+      )}
     </div>
   );
 }

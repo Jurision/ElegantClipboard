@@ -12,18 +12,34 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
+import {
+  DEFAULT_FONT_STACK,
+  resolveCardFontFamilyCss,
+  resolveUiFontFamilyCss,
+} from "@/lib/fonts";
 import { logError } from "@/lib/logger";
+import { getPreviewPresentation, previewPresentationChanged } from "@/lib/preview-presentation";
 import { isUISettingsInitialized, useUISettings, whenUISettingsReady } from "@/stores/ui-settings";
 
 const THEME_CLASSES = ["theme-emerald", "theme-cyan", "theme-system"];
 
+/** 系统强调色 IPC 返回前使用的占位值，避免首屏无主题 class 闪白 */
+export const FALLBACK_SYSTEM_ACCENT = "210 65% 50%";
+
 let _initialized = false;
 let _accentColor: string | null = null;
+let _readyResolved = false;
 let _readyResolve: (() => void) | null = null;
-let _lastTextPreviewTheme: "dark" | "light" | null = null;
+let _lastPreviewPresentation: ReturnType<typeof getPreviewPresentation> | null = null;
 const _readyPromise = new Promise<void>((resolve) => {
   _readyResolve = resolve;
 });
+
+function resolveThemeReady() {
+  if (_readyResolved) return;
+  _readyResolved = true;
+  _readyResolve?.();
+}
 
 // 强调色变更订阅者（主题预览用）
 const _accentSubscribers = new Set<(color: string | null) => void>();
@@ -68,16 +84,20 @@ function applyWindowEffect() {
   }
 }
 
-const DEFAULT_FONT_STACK = '"CustomFont", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
-const DEFAULT_CONTENT_FONT_STACK = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
-
 function applyFontSettings() {
-  const { customFont, uiFontSize, cardFont, cardFontSize } = useUISettings.getState();
+  const { customFont, uiFontSize, cardFont, cardFontSize, previewFont, previewFontSize } =
+    useUISettings.getState();
   const root = document.documentElement;
+  const uiFontFamily = resolveUiFontFamilyCss(customFont);
+  const cardFontFamily = resolveCardFontFamilyCss(cardFont, customFont);
+  const previewFontFamily = previewFont
+    ? `"${previewFont}", ${DEFAULT_FONT_STACK}`
+    : cardFontFamily;
 
   // --- UI 字体 ---
+  root.style.setProperty("--ui-font-family", uiFontFamily);
   if (customFont) {
-    document.body.style.fontFamily = `"${customFont}", ${DEFAULT_FONT_STACK}`;
+    document.body.style.fontFamily = uiFontFamily;
   } else {
     document.body.style.removeProperty("font-family");
   }
@@ -90,18 +110,29 @@ function applyFontSettings() {
     root.style.fontSize = `${rootPx}px`;
   }
 
-  // --- 卡片字体（始终设置变量，确保 inline style 引用有效） ---
-  root.style.setProperty(
-    "--card-font-family",
-    cardFont ? `"${cardFont}", ${DEFAULT_CONTENT_FONT_STACK}` : DEFAULT_CONTENT_FONT_STACK,
-  );
+  // --- 卡片 / 预览字体（CSS 变量供 .clipboard-content 与悬浮预览 IPC 使用） ---
+  root.style.setProperty("--card-font-family", cardFontFamily);
+  root.style.setProperty("--preview-font-family", previewFontFamily);
 
-  // --- 卡片字号（固定 px，不受根字号缩放） ---
   if (cardFontSize !== 14) {
     root.style.setProperty("--card-font-size", `${cardFontSize}px`);
   } else {
     root.style.removeProperty("--card-font-size");
   }
+
+  if (previewFontSize !== 13) {
+    root.style.setProperty("--preview-font-size", `${previewFontSize}px`);
+  } else {
+    root.style.removeProperty("--preview-font-size");
+  }
+}
+
+function applySystemAccent(root: HTMLElement) {
+  const parts = (_accentColor ?? FALLBACK_SYSTEM_ACCENT).split(" ");
+  root.classList.add("theme-system");
+  root.style.setProperty("--system-accent-h", parts[0]);
+  root.style.setProperty("--system-accent-s", parts[1] || "65%");
+  root.style.setProperty("--system-accent-l", parts[2] || "50%");
 }
 
 function apply() {
@@ -113,15 +144,30 @@ function apply() {
   root.style.removeProperty("--system-accent-s");
   root.style.removeProperty("--system-accent-l");
 
-  if (colorTheme === "system" && _accentColor) {
-    const parts = _accentColor.split(" ");
-    root.classList.add("theme-system");
-    root.style.setProperty("--system-accent-h", parts[0]);
-    root.style.setProperty("--system-accent-s", parts[1] || "65%");
-    root.style.setProperty("--system-accent-l", parts[2] || "50%");
-  } else if (colorTheme !== "default" && colorTheme !== "system") {
+  if (colorTheme === "system") {
+    applySystemAccent(root);
+  } else if (colorTheme !== "default") {
     root.classList.add(`theme-${colorTheme}`);
   }
+}
+
+function isMainThemeWindow(): boolean {
+  const path = window.location.pathname;
+  return path === "/" || path === "/index.html" || path.endsWith("/index.html");
+}
+
+function syncPreviewPresentation() {
+  if (!isMainThemeWindow()) return;
+  const payload = getPreviewPresentation();
+  void emitTo("text-preview", "text-preview-theme", payload).catch(() => {});
+  void emitTo("image-preview", "image-preview-theme", payload).catch(() => {});
+}
+
+function syncPreviewWindowEffects(windowEffect: string) {
+  if (!isMainThemeWindow()) return;
+  void invoke("sync_preview_window_effects", { windowEffect }).catch((error) => {
+    logError("Failed to sync preview window effects:", error);
+  });
 }
 
 /** 初始化主题系统，可安全多次调用，每个窗口仅执行一次 */
@@ -137,16 +183,10 @@ export function initTheme(): Promise<void> {
     const isDark =
       darkMode === "dark" ? true : darkMode === "light" ? false : mq.matches;
     document.documentElement.classList.toggle("dark", isDark);
-    const nextTextPreviewTheme = isDark ? "dark" : "light";
-    if (nextTextPreviewTheme !== _lastTextPreviewTheme) {
-      _lastTextPreviewTheme = nextTextPreviewTheme;
-      if (useUISettings.getState().textPreviewEnabled) {
-        emitTo("text-preview", "text-preview-theme", {
-          theme: nextTextPreviewTheme,
-        }).catch((error) => {
-          logError("Failed to sync text preview theme:", error);
-        });
-      }
+    const nextPresentation = getPreviewPresentation();
+    if (previewPresentationChanged(_lastPreviewPresentation, nextPresentation)) {
+      _lastPreviewPresentation = nextPresentation;
+      syncPreviewPresentation();
     }
   }
 
@@ -157,9 +197,30 @@ export function initTheme(): Promise<void> {
   useUISettings.subscribe((state, prev) => {
     if (state.sharpCorners !== prev.sharpCorners) {
       applySharpCorners();
+      _lastPreviewPresentation = getPreviewPresentation();
+      syncPreviewPresentation();
+    }
+    if (state.colorTheme !== prev.colorTheme) {
+      apply();
+      _lastPreviewPresentation = getPreviewPresentation();
+      syncPreviewPresentation();
+      if (state.colorTheme === "system" && !_accentColor) {
+        invoke<string | null>("get_system_accent_color").then((color) => {
+          _accentColor = color;
+          apply();
+          notifyAccentSubscribers();
+          _lastPreviewPresentation = getPreviewPresentation();
+          syncPreviewPresentation();
+        }).catch((error) => {
+          logError("Failed to fetch system accent color on theme switch:", error);
+        });
+      }
     }
     if (state.windowEffect !== prev.windowEffect) {
       applyWindowEffect();
+      _lastPreviewPresentation = getPreviewPresentation();
+      syncPreviewWindowEffects(state.windowEffect);
+      syncPreviewPresentation();
     }
     if (state.darkMode !== prev.darkMode) {
       applyDarkMode();
@@ -172,23 +233,13 @@ export function initTheme(): Promise<void> {
       state.customFont !== prev.customFont ||
       state.uiFontSize !== prev.uiFontSize ||
       state.cardFont !== prev.cardFont ||
-      state.cardFontSize !== prev.cardFontSize
+      state.cardFontSize !== prev.cardFontSize ||
+      state.previewFont !== prev.previewFont ||
+      state.previewFontSize !== prev.previewFontSize
     ) {
       applyFontSettings();
-    }
-    if (state.colorTheme !== prev.colorTheme) {
-      if (state.colorTheme === "system" && !_accentColor) {
-        // 切换到系统主题但还未获取强调色
-        invoke<string | null>("get_system_accent_color").then((color) => {
-          _accentColor = color;
-          apply();
-        }).catch((error) => {
-          logError("Failed to fetch system accent color on theme switch:", error);
-          apply();
-        });
-      } else {
-        apply();
-      }
+      _lastPreviewPresentation = getPreviewPresentation();
+      syncPreviewPresentation();
     }
   });
 
@@ -197,6 +248,10 @@ export function initTheme(): Promise<void> {
     _accentColor = event.payload;
     notifyAccentSubscribers();
     apply();
+    if (useUISettings.getState().colorTheme === "system") {
+      _lastPreviewPresentation = getPreviewPresentation();
+      syncPreviewPresentation();
+    }
   });
 
   // --- 初始化应用 ---
@@ -209,8 +264,13 @@ export function initTheme(): Promise<void> {
   void whenUISettingsReady().then(() => {
     applyWindowEffect();
     applyFontSettings();
+    apply();
   });
-  // 始终获取强调色以供主题预览使用
+
+  // 先用 store 默认值上色，系统强调色异步补齐，不阻塞首屏
+  apply();
+  resolveThemeReady();
+
   invoke<string | null>("get_system_accent_color")
     .then((color) => {
       _accentColor = color;
@@ -219,9 +279,7 @@ export function initTheme(): Promise<void> {
     })
     .catch((error) => {
       logError("Failed to fetch initial system accent color:", error);
-      apply();
-    })
-    .finally(() => _readyResolve?.());
+    });
 
   return _readyPromise;
 }

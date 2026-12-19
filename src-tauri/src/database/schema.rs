@@ -13,12 +13,13 @@ CREATE TABLE IF NOT EXISTS groups (
 -- group_id = <id>  => belongs to that custom group
 CREATE TABLE IF NOT EXISTS clipboard_items (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    content_type TEXT NOT NULL CHECK(content_type IN ('text', 'image', 'html', 'rtf', 'files')),
+    content_type TEXT NOT NULL,
     text_content TEXT,
     html_content TEXT,
     rtf_content TEXT,
     image_path TEXT,
     file_paths TEXT,
+    file_payload TEXT,
     content_hash TEXT NOT NULL,
     semantic_hash TEXT NOT NULL,
     preview TEXT,
@@ -80,7 +81,8 @@ INSERT OR IGNORE INTO settings (key, value) VALUES
     ('autostart_enabled', 'false'),
     ('theme', 'system'),
     ('language', 'zh-CN'),
-    ('auto_cleanup_days', '30');
+    ('auto_cleanup_days', '30'),
+    ('media_cleanup_days', '7');
 "#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -91,6 +93,7 @@ pub enum ContentType {
     Html,
     Rtf,
     Files,
+    Url,
 }
 
 impl ContentType {
@@ -101,6 +104,7 @@ impl ContentType {
             ContentType::Html => "html",
             ContentType::Rtf => "rtf",
             ContentType::Files => "files",
+            ContentType::Url => "url",
         }
     }
 }

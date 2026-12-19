@@ -1,11 +1,12 @@
+use super::file_clipboard::{self, FileCaptureData};
 use super::source_app::{self, SourceAppInfo};
-use super::{compute_semantic_hash, semantic_hash_from_text};
+use super::{canonical_url_text, compute_semantic_hash, is_url, semantic_hash_from_text};
 use crate::database::{
     ClipboardRepository, ContentType, Database, NewClipboardItem, SettingsRepository,
 };
 use blake3::Hasher;
-use image::ImageReader;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
 const DEFAULT_MAX_CONTENT_SIZE: usize = 1_048_576;
@@ -13,6 +14,7 @@ const DEFAULT_MAX_IMAGE_SIZE: usize = 50 * 1024 * 1024;
 const MAX_PREVIEW_LENGTH: usize = 200;
 const DEFAULT_MAX_HISTORY_COUNT: i64 = 0;
 const DEFAULT_AUTO_CLEANUP_DAYS: i64 = 30;
+const DEFAULT_MEDIA_CLEANUP_DAYS: i64 = 7;
 
 /// 通配符匹配（支持 * 和 ?，不区分大小写，O(n) 空间）
 fn wildcard_match(pattern: &str, text: &str) -> bool {
@@ -83,13 +85,49 @@ fn truncate_content(content: String, max_size: usize, content_type: &str) -> Str
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ImageCapture {
+    pub temp_path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    pub byte_size: usize,
+    /// 伴侣文件：原始 CF_DIB 数据（用于 Photoshop 等专业软件粘贴兼容）
+    pub dib_path: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone)]
 pub enum ClipboardContent {
     Text(String),
-    Html { html: String, text: Option<String> },
-    Rtf { rtf: String, text: Option<String> },
-    Image(Vec<u8>),
-    Files(Vec<String>),
+    Html {
+        html: String,
+        text: Option<String>,
+        rtf: Option<String>,
+    },
+    Rtf {
+        rtf: String,
+        text: Option<String>,
+    },
+    ImageFile(ImageCapture),
+    Files(FileCaptureData),
+}
+pub(crate) fn cleanup_capture_content(content: &ClipboardContent) {
+    if let ClipboardContent::ImageFile(capture) = content {
+        if let Err(e) = std::fs::remove_file(&capture.temp_path) {
+            debug!(
+                "Failed to remove capture temp file {:?}: {}",
+                capture.temp_path, e
+            );
+        }
+        if let Some(ref dib_path) = capture.dib_path {
+            let _ = std::fs::remove_file(dib_path);
+        }
+    }
+}
+
+impl Drop for ClipboardContent {
+    fn drop(&mut self) {
+        cleanup_capture_content(self);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -98,11 +136,79 @@ struct ContentHashes {
     semantic_hash: String,
 }
 
+/// 处理剪贴板内容所需的设置，批量读取避免多次数据库查询
+struct ProcessSettings {
+    max_content_size: usize,
+    dedup_strategy: String,
+    text_dedup_mode: String,
+    max_history_count: i64,
+    auto_cleanup_days: i64,
+    media_cleanup_days: i64,
+}
+
+/// 剪贴板变更热路径所需的设置，单次批量查询
+#[derive(Debug, Clone)]
+pub struct ClipChangeSettings {
+    app_filter_enabled: bool,
+    app_filter_list: Option<String>,
+    app_filter_mode: String,
+    pub max_image_bytes: usize,
+}
+
+impl Default for ClipChangeSettings {
+    fn default() -> Self {
+        Self {
+            app_filter_enabled: false,
+            app_filter_list: None,
+            app_filter_mode: "blacklist".to_string(),
+            max_image_bytes: DEFAULT_MAX_IMAGE_SIZE,
+        }
+    }
+}
+
+impl ClipChangeSettings {
+    /// 检查来源应用是否应被过滤（无 DB 查询）
+    pub fn is_source_app_excluded(&self, source: &Option<SourceAppInfo>) -> bool {
+        let Some(source) = source else {
+            return false;
+        };
+
+        if !self.app_filter_enabled {
+            return false;
+        }
+
+        let filter_list = match self.app_filter_list.as_deref() {
+            Some(s) => s,
+            None => return false,
+        };
+
+        let exe_name = std::path::Path::new(&source.exe_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+
+        let matches = filter_list.split(',').any(|entry| {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                return false;
+            }
+            matches_app_filter(entry, &source.app_name, exe_name, &source.exe_path)
+        });
+
+        match self.app_filter_mode.as_str() {
+            "whitelist" => !matches,
+            _ => matches,
+        }
+    }
+}
+
 pub struct ClipboardHandler {
     repository: ClipboardRepository,
     settings_repo: SettingsRepository,
     images_path: PathBuf,
     icons_path: PathBuf,
+    /// 内存级去重：最近一次成功处理的内容哈希，防止快速连续事件绕过 DB dedup
+    last_content_hash: parking_lot::Mutex<String>,
 }
 
 impl ClipboardHandler {
@@ -118,78 +224,112 @@ impl ClipboardHandler {
             settings_repo: SettingsRepository::new(db),
             images_path,
             icons_path,
+            last_content_hash: parking_lot::Mutex::new(String::new()),
         }
     }
 
-    fn get_max_content_size(&self) -> usize {
-        self.settings_repo
+    /// 批量读取处理所需的全部设置，单次数据库查询
+    fn get_process_settings(&self) -> ProcessSettings {
+        let keys = [
+            "max_content_size_kb",
+            "dedup_strategy",
+            "text_dedup_mode",
+            "max_history_count",
+            "auto_cleanup_days",
+            "media_cleanup_days",
+        ];
+        let batch = self.settings_repo.get_batch(&keys);
+
+        let max_content_size = batch
             .get("max_content_size_kb")
-            .ok()
-            .flatten()
+            .and_then(|v| v.as_deref())
             .and_then(|s| s.parse::<usize>().ok())
-            .map(|kb| kb * 1024)
-            .unwrap_or(DEFAULT_MAX_CONTENT_SIZE)
-    }
+            .map_or(DEFAULT_MAX_CONTENT_SIZE, |kb| kb * 1024);
 
-    /// 图片大小上限（字节），0 表示不限制
-    pub fn get_max_image_size(&self) -> usize {
-        self.settings_repo
-            .get("max_image_size_kb")
-            .ok()
-            .flatten()
-            .and_then(|s| s.parse::<usize>().ok())
-            .map(|kb| kb.saturating_mul(1024))
-            .unwrap_or(DEFAULT_MAX_IMAGE_SIZE)
-    }
-
-    fn get_max_history_count(&self) -> i64 {
-        self.settings_repo
-            .get("max_history_count")
-            .ok()
-            .flatten()
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(DEFAULT_MAX_HISTORY_COUNT)
-    }
-
-    fn get_auto_cleanup_days(&self) -> i64 {
-        self.settings_repo
-            .get("auto_cleanup_days")
-            .ok()
-            .flatten()
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(DEFAULT_AUTO_CLEANUP_DAYS)
-    }
-
-    fn get_dedup_strategy(&self) -> &str {
-        // 每次读取策略（用户可能修改设置）
-        match self
-            .settings_repo
+        let dedup_strategy = batch
             .get("dedup_strategy")
-            .ok()
-            .flatten()
-            .as_deref()
-        {
-            Some("ignore") => "ignore",
-            Some("always_new") => "always_new",
-            _ => "move_to_top", // 默认行为
+            .and_then(|v| v.as_deref())
+            .unwrap_or("move_to_top")
+            .to_string();
+
+        let text_dedup_mode = batch
+            .get("text_dedup_mode")
+            .and_then(|v| v.as_deref())
+            .unwrap_or("semantic")
+            .to_string();
+
+        let max_history_count = batch
+            .get("max_history_count")
+            .and_then(|v| v.as_deref())
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(DEFAULT_MAX_HISTORY_COUNT);
+
+        let auto_cleanup_days = batch
+            .get("auto_cleanup_days")
+            .and_then(|v| v.as_deref())
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(DEFAULT_AUTO_CLEANUP_DAYS);
+
+        let media_cleanup_days = batch
+            .get("media_cleanup_days")
+            .and_then(|v| v.as_deref())
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(DEFAULT_MEDIA_CLEANUP_DAYS);
+
+        ProcessSettings {
+            max_content_size,
+            dedup_strategy,
+            text_dedup_mode,
+            max_history_count,
+            auto_cleanup_days,
+            media_cleanup_days,
+        }
+    }
+
+    /// 批量读取剪贴板变更热路径所需的全部设置，单次数据库查询
+    pub(crate) fn get_clip_change_settings(&self) -> ClipChangeSettings {
+        let keys = [
+            "app_filter_enabled",
+            "app_filter_list",
+            "app_filter_mode",
+            "max_image_size_kb",
+        ];
+        let batch = self.settings_repo.get_batch(&keys);
+
+        let app_filter_enabled = batch
+            .get("app_filter_enabled")
+            .and_then(|v| v.as_deref())
+            .is_some_and(|v| v == "true");
+
+        let app_filter_list = batch
+            .get("app_filter_list")
+            .and_then(|v| v.as_deref())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+
+        let app_filter_mode = batch
+            .get("app_filter_mode")
+            .and_then(|v| v.as_deref())
+            .unwrap_or("blacklist")
+            .to_string();
+
+        let max_image_bytes = batch
+            .get("max_image_size_kb")
+            .and_then(|v| v.as_deref())
+            .and_then(|s| s.parse::<usize>().ok())
+            .map_or(DEFAULT_MAX_IMAGE_SIZE, |kb| kb.saturating_mul(1024));
+
+        ClipChangeSettings {
+            app_filter_enabled,
+            app_filter_list,
+            app_filter_mode,
+            max_image_bytes,
         }
     }
 
     /// 检查内容类型是否被允许监听
-    /// 读取 `monitor_types` 设置（逗号分隔，如 "text,html,rtf,image,files"）
+    /// 读取 `monitor_types` 设置（逗号分隔，如 "text,html,rtf,image,files,url"）
     /// 默认全部允许
-    fn get_text_dedup_mode(&self) -> &str {
-        match self
-            .settings_repo
-            .get("text_dedup_mode")
-            .ok()
-            .flatten()
-            .as_deref()
-        {
-            Some("strict") => "strict",
-            _ => "semantic",
-        }
-    }
     pub fn is_content_type_allowed(&self, content: &ClipboardContent) -> bool {
         let allowed = self.settings_repo.get("monitor_types").ok().flatten();
 
@@ -200,76 +340,19 @@ impl ClipboardHandler {
         };
 
         let content_type = match content {
+            ClipboardContent::Text(text) if is_url(text) => "url",
             ClipboardContent::Text(_) => "text",
             ClipboardContent::Html { .. } => "html",
             ClipboardContent::Rtf { .. } => "rtf",
-            ClipboardContent::Image(_) => "image",
+            ClipboardContent::ImageFile(_) => "image",
             ClipboardContent::Files(_) => "files",
         };
 
-        allowed.split(',').any(|t| t.trim() == content_type)
-    }
-
-    /// 检查来源应用是否应被过滤
-    /// 设置项：
-    ///   - `app_filter_enabled`: "true"/"false"（默认 false）
-    ///   - `app_filter_mode`: "blacklist"（默认）/ "whitelist"
-    ///   - `app_filter_list`: 逗号分隔的规则列表，支持通配符 * 和 ?
-    ///
-    /// 黑名单模式：匹配则排除；白名单模式：不匹配则排除
-    pub fn is_source_app_excluded(
-        &self,
-        source: &Option<super::source_app::SourceAppInfo>,
-    ) -> bool {
-        let source = match source {
-            Some(s) => s,
-            None => return false,
-        };
-
-        // 检查是否启用
-        let enabled = self
-            .settings_repo
-            .get("app_filter_enabled")
-            .ok()
-            .flatten()
-            .map(|v| v == "true")
-            .unwrap_or(false);
-        if !enabled {
+        if content_type == "url" && !allowed.split(',').any(|t| t.trim() == "url") {
             return false;
         }
 
-        let filter_list = self.settings_repo.get("app_filter_list").ok().flatten();
-
-        let filter_list = match filter_list {
-            Some(ref s) if !s.is_empty() => s,
-            _ => return false,
-        };
-
-        let mode = self
-            .settings_repo
-            .get("app_filter_mode")
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "blacklist".to_string());
-
-        // 提取可执行文件名
-        let exe_name = std::path::Path::new(&source.exe_path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-
-        let matches = filter_list.split(',').any(|entry| {
-            let entry = entry.trim();
-            if entry.is_empty() {
-                return false;
-            }
-            matches_app_filter(entry, &source.app_name, exe_name, &source.exe_path)
-        });
-
-        match mode.as_str() {
-            "whitelist" => !matches, // 白名单：不在列表中则排除
-            _ => matches,            // 黑名单（默认）：在列表中则排除
-        }
+        allowed.split(',').any(|t| t.trim() == content_type)
     }
 
     /// 处理剪贴板内容，去重后存入数据库
@@ -279,7 +362,9 @@ impl ClipboardHandler {
         source: Option<SourceAppInfo>,
         group_id: Option<i64>,
     ) -> Result<Option<i64>, String> {
-        let max_content_size = self.get_max_content_size();
+        // 批量读取所有设置，单次数据库查询替代 5-6 次独立查询
+        let settings = self.get_process_settings();
+        let max_content_size = settings.max_content_size;
 
         // max_content_size 仅限制文本类内容
         if max_content_size > 0 {
@@ -296,11 +381,22 @@ impl ClipboardHandler {
             }
         }
 
-        let hashes = self.calculate_hashes(&content);
-        let dedup = self.get_dedup_strategy();
+        let hashes = self.calculate_hashes(&content)?;
+        let dedup = &settings.dedup_strategy;
         let text_like = Self::is_text_like_content(&content);
-        let text_dedup_mode = self.get_text_dedup_mode();
+        let text_dedup_mode = &settings.text_dedup_mode;
         let text_use_strict = text_like && text_dedup_mode == "strict";
+
+        // 内存级去重：防止快速连续事件（如 Zen 浏览器 1ms 内两次事件）绕过 DB dedup
+        // 仅在 dedup 策略不是 always_new 时生效
+        if dedup != "always_new" {
+            let mut last = self.last_content_hash.lock();
+            if *last == hashes.content_hash {
+                debug!("Content hash matches last processed, skipping (memory dedup)");
+                return Ok(None);
+            }
+            last.clone_from(&hashes.content_hash);
+        }
 
         if dedup != "always_new"
             && if text_like {
@@ -317,30 +413,52 @@ impl ClipboardHandler {
             }
             .map_err(|e| e.to_string())?
         {
-            match dedup {
-                "ignore" => {
-                    debug!("Content already exists, ignoring (dedup=ignore)");
-                    return Ok(None);
-                }
-                _ => {
-                    // move_to_top: 更新访问时间并置顶
-                    debug!("Content already exists, updating access time (dedup=move_to_top)");
-                    return if text_like {
-                        if text_use_strict {
-                            self.repository
-                                .touch_by_hash(&hashes.content_hash, group_id)
-                                .map_err(|e| e.to_string())
-                        } else {
-                            self.repository
-                                .touch_by_semantic_hash(&hashes.semantic_hash, group_id)
-                                .map_err(|e| e.to_string())
-                        }
-                    } else {
+            if dedup.as_str() == "ignore" {
+                debug!("Content already exists, ignoring (dedup=ignore)");
+                return Ok(None);
+            } else {
+                // move_to_top: 更新访问时间并置顶；HTML/RTF 同时刷新富文本字段
+                debug!("Content already exists, updating access time (dedup=move_to_top)");
+                let id = if text_like {
+                    if text_use_strict {
                         self.repository
                             .touch_by_hash(&hashes.content_hash, group_id)
-                            .map_err(|e| e.to_string())
-                    };
+                    } else {
+                        self.repository
+                            .touch_by_semantic_hash(&hashes.semantic_hash, group_id)
+                    }
+                } else {
+                    self.repository
+                        .touch_by_hash(&hashes.content_hash, group_id)
                 }
+                .map_err(|e| e.to_string())?;
+
+                if let (Some(id), true) = (
+                    id,
+                    matches!(
+                        content,
+                        ClipboardContent::Html { .. } | ClipboardContent::Rtf { .. }
+                    ),
+                ) {
+                    let refreshed = match &content {
+                        ClipboardContent::Html { html, text, rtf } => self.process_html(
+                            html.clone(),
+                            text.clone(),
+                            rtf.clone(),
+                            &hashes,
+                            max_content_size,
+                        )?,
+                        ClipboardContent::Rtf { rtf, text } => {
+                            self.process_rtf(rtf.clone(), text.clone(), &hashes, max_content_size)?
+                        }
+                        _ => unreachable!(),
+                    };
+                    self.repository
+                        .refresh_rich_fields(id, &refreshed)
+                        .map_err(|e| e.to_string())?;
+                }
+
+                return Ok(id);
             }
         }
 
@@ -355,17 +473,37 @@ impl ClipboardHandler {
             }
             None => (None, None),
         };
-
-        let mut item = match content {
-            ClipboardContent::Text(text) => self.process_text(text, &hashes, max_content_size)?,
-            ClipboardContent::Html { html, text } => {
-                self.process_html(html, text, &hashes, max_content_size)?
+        // 安全地从 ClipboardContent（impl Drop）中取出内部值
+        // 通过 ManuallyDrop 阻止 Drop 运行，process_image_file 已自行处理临时文件
+        let mut item = {
+            let mut content = std::mem::ManuallyDrop::new(content);
+            // SAFETY: 逐字段 take 所有权，ManuallyDrop 阻止外层 Drop
+            match &mut *content {
+                ClipboardContent::Text(text) => {
+                    let text = std::mem::take(text);
+                    self.process_text(text, &hashes, max_content_size)?
+                }
+                ClipboardContent::Html { html, text, rtf } => {
+                    let html = std::mem::take(html);
+                    let text = std::mem::take(text);
+                    let rtf = std::mem::take(rtf);
+                    self.process_html(html, text, rtf, &hashes, max_content_size)?
+                }
+                ClipboardContent::Rtf { rtf, text } => {
+                    let rtf = std::mem::take(rtf);
+                    let text = std::mem::take(text);
+                    self.process_rtf(rtf, text, &hashes, max_content_size)?
+                }
+                ClipboardContent::ImageFile(capture) => {
+                    let capture = std::mem::take(capture);
+                    self.process_image_file(capture, &hashes)?
+                }
+                ClipboardContent::Files(files) => {
+                    let files = std::mem::take(files);
+                    // staging 使用 file_clipboard 内置 50MB 上限，与文本长度限制无关
+                    self.process_files(files, &hashes, 0)?
+                }
             }
-            ClipboardContent::Rtf { rtf, text } => {
-                self.process_rtf(rtf, text, &hashes, max_content_size)?
-            }
-            ClipboardContent::Image(data) => self.process_image(data, &hashes)?,
-            ClipboardContent::Files(files) => self.process_files(files, &hashes)?,
         };
 
         item.source_app_name = source_app_name;
@@ -386,14 +524,13 @@ impl ClipboardHandler {
         );
 
         // 执行最大历史数限制，清理旧图片
-        let max_history_count = self.get_max_history_count();
-        if max_history_count > 0 {
+        if settings.max_history_count > 0 {
             match self
                 .repository
-                .enforce_max_count(max_history_count, group_id)
+                .enforce_max_count(settings.max_history_count, group_id)
             {
-                Ok((deleted, image_paths)) => {
-                    super::cleanup_image_files(&image_paths);
+                Ok((deleted, image_paths, file_payloads)) => {
+                    super::cleanup_deleted_assets(&image_paths, &file_payloads);
                     if deleted > 0 {
                         debug!("Enforced max count: removed {} old items", deleted);
                     }
@@ -402,23 +539,43 @@ impl ClipboardHandler {
             }
         }
 
-        // 自动清理超过指定天数的旧记录
-        let auto_cleanup_days = self.get_auto_cleanup_days();
-        if auto_cleanup_days > 0 {
-            match self
-                .repository
-                .delete_older_than(auto_cleanup_days, group_id)
-            {
-                Ok((deleted, image_paths)) => {
-                    super::cleanup_image_files(&image_paths);
+        // 自动清理超过指定天数的文本类旧记录（text / html / rtf / url）
+        if settings.auto_cleanup_days > 0 {
+            match self.repository.delete_older_than_by_type(
+                settings.auto_cleanup_days,
+                group_id,
+                Some("text,html,rtf,url"),
+            ) {
+                Ok((deleted, image_paths, file_payloads)) => {
+                    super::cleanup_deleted_assets(&image_paths, &file_payloads);
                     if deleted > 0 {
                         info!(
-                            "Auto-cleanup: removed {} items older than {} days",
-                            deleted, auto_cleanup_days
+                            "Auto-cleanup: removed {} text items older than {} days",
+                            deleted, settings.auto_cleanup_days
                         );
                     }
                 }
-                Err(e) => warn!("Failed to auto-cleanup old items: {}", e),
+                Err(e) => warn!("Failed to auto-cleanup old text items: {}", e),
+            }
+        }
+
+        // 独立清理超过指定天数的图片与文件缓存（image / files）
+        if settings.media_cleanup_days > 0 {
+            match self.repository.delete_older_than_by_type(
+                settings.media_cleanup_days,
+                group_id,
+                Some("image,files"),
+            ) {
+                Ok((deleted, image_paths, file_payloads)) => {
+                    super::cleanup_deleted_assets(&image_paths, &file_payloads);
+                    if deleted > 0 {
+                        info!(
+                            "Media auto-cleanup: removed {} media/file items older than {} days",
+                            deleted, settings.media_cleanup_days
+                        );
+                    }
+                }
+                Err(e) => warn!("Failed to auto-cleanup old media items: {}", e),
             }
         }
 
@@ -430,8 +587,10 @@ impl ClipboardHandler {
             ClipboardContent::Text(text) => text.len(),
             ClipboardContent::Html { html, .. } => html.len(),
             ClipboardContent::Rtf { rtf, .. } => rtf.len(),
-            ClipboardContent::Image(data) => data.len(),
-            ClipboardContent::Files(files) => files.iter().map(|f| f.len()).sum(),
+            ClipboardContent::ImageFile(capture) => capture.byte_size,
+            ClipboardContent::Files(files) => {
+                files.paths.iter().map(std::string::String::len).sum()
+            }
         }
     }
 
@@ -444,11 +603,15 @@ impl ClipboardHandler {
         )
     }
 
-    fn calculate_hashes(&self, content: &ClipboardContent) -> ContentHashes {
-        let content_hash = self.calculate_hash(content);
+    fn calculate_hashes(&self, content: &ClipboardContent) -> Result<ContentHashes, String> {
+        let content_hash = self.calculate_hash(content)?;
         let semantic_hash = match content {
             ClipboardContent::Text(text) => {
-                semantic_hash_from_text(text).unwrap_or_else(|| content_hash.clone())
+                if is_url(text) {
+                    content_hash.clone()
+                } else {
+                    semantic_hash_from_text(text).unwrap_or_else(|| content_hash.clone())
+                }
             }
             ClipboardContent::Html { text, .. } => {
                 compute_semantic_hash("html", text.as_deref(), &content_hash)
@@ -456,23 +619,28 @@ impl ClipboardHandler {
             ClipboardContent::Rtf { text, .. } => {
                 compute_semantic_hash("rtf", text.as_deref(), &content_hash)
             }
-            ClipboardContent::Image(_) => content_hash.clone(),
+            ClipboardContent::ImageFile(_) => content_hash.clone(),
             ClipboardContent::Files(_) => content_hash.clone(),
         };
 
-        ContentHashes {
+        Ok(ContentHashes {
             content_hash,
             semantic_hash,
-        }
+        })
     }
 
-    fn calculate_hash(&self, content: &ClipboardContent) -> String {
+    fn calculate_hash(&self, content: &ClipboardContent) -> Result<String, String> {
         let mut hasher = Hasher::new();
 
         match content {
             ClipboardContent::Text(text) => {
-                hasher.update(b"text:");
-                hasher.update(text.as_bytes());
+                if let Some(canonical) = canonical_url_text(text) {
+                    hasher.update(b"url:");
+                    hasher.update(canonical.as_bytes());
+                } else {
+                    hasher.update(b"text:");
+                    hasher.update(text.as_bytes());
+                }
             }
             ClipboardContent::Html { html, .. } => {
                 hasher.update(b"html:");
@@ -482,20 +650,24 @@ impl ClipboardHandler {
                 hasher.update(b"rtf:");
                 hasher.update(rtf.as_bytes());
             }
-            ClipboardContent::Image(data) => {
+            ClipboardContent::ImageFile(capture) => {
                 hasher.update(b"image:");
-                hasher.update(data);
+                hash_file_into_hasher(&mut hasher, &capture.temp_path)?;
             }
             ClipboardContent::Files(files) => {
                 hasher.update(b"files:");
-                for file in files {
+                for file in &files.paths {
                     hasher.update(file.as_bytes());
                     hasher.update(b"|");
+                }
+                if let Some(ref raw) = files.hdrop_raw {
+                    hasher.update(b"hdrop:");
+                    hasher.update(raw);
                 }
             }
         }
 
-        hasher.finalize().to_hex().to_string()
+        Ok(hasher.finalize().to_hex().to_string())
     }
 
     fn process_text(
@@ -504,13 +676,24 @@ impl ClipboardHandler {
         hashes: &ContentHashes,
         max_size: usize,
     ) -> Result<NewClipboardItem, String> {
-        let byte_size = text.len() as i64;
+        let is_url = canonical_url_text(&text).is_some();
+        let text = if is_url {
+            text.trim().to_string()
+        } else {
+            text
+        };
         let char_count = Some(text.chars().count() as i64);
         let preview = Self::create_preview(&text);
+        let content_type = if is_url {
+            ContentType::Url
+        } else {
+            ContentType::Text
+        };
         let text_content = truncate_content(text, max_size, "Text");
+        let byte_size = text_content.len() as i64;
 
         Ok(NewClipboardItem {
-            content_type: ContentType::Text,
+            content_type,
             text_content: Some(text_content),
             content_hash: hashes.content_hash.clone(),
             semantic_hash: hashes.semantic_hash.clone(),
@@ -525,15 +708,16 @@ impl ClipboardHandler {
         &self,
         html: String,
         text: Option<String>,
+        rtf: Option<String>,
         hashes: &ContentHashes,
         max_size: usize,
     ) -> Result<NewClipboardItem, String> {
-        let byte_size = html.len() as i64;
         let preview = text
             .as_ref()
-            .map(|t| Self::create_preview(t))
-            .unwrap_or_else(|| Self::create_preview(&html));
+            .map_or_else(|| Self::create_preview(&html), |t| Self::create_preview(t));
         let html_content = truncate_content(html, max_size, "HTML");
+        let byte_size = html_content.len() as i64;
+        let rtf_content = rtf.map(|r| super::rtf_storage::truncate_rtf_storage(r, max_size));
 
         let char_count = text.as_ref().map(|t| t.chars().count() as i64);
 
@@ -541,6 +725,7 @@ impl ClipboardHandler {
             content_type: ContentType::Html,
             text_content: text,
             html_content: Some(html_content),
+            rtf_content,
             content_hash: hashes.content_hash.clone(),
             semantic_hash: hashes.semantic_hash.clone(),
             preview: Some(preview),
@@ -557,12 +742,11 @@ impl ClipboardHandler {
         hashes: &ContentHashes,
         max_size: usize,
     ) -> Result<NewClipboardItem, String> {
-        let byte_size = rtf.len() as i64;
         let preview = text
             .as_ref()
-            .map(|t| Self::create_preview(t))
-            .unwrap_or_else(|| "[RTF Content]".to_string());
-        let rtf_content = truncate_content(rtf, max_size, "RTF");
+            .map_or_else(|| "[RTF Content]".to_string(), |t| Self::create_preview(t));
+        let rtf_content = super::rtf_storage::truncate_rtf_storage(rtf, max_size);
+        let byte_size = rtf_content.len() as i64;
 
         let char_count = text.as_ref().map(|t| t.chars().count() as i64);
 
@@ -579,32 +763,46 @@ impl ClipboardHandler {
         })
     }
 
-    /// 处理图片内容：保存到磁盘并提取宽高元数据
-    fn process_image(
+    /// 处理图片：将 watcher 写入的临时 PNG rename 到 hash 命名路径，同时处理 DIB 伴侣文件
+    fn process_image_file(
         &self,
-        data: Vec<u8>,
+        capture: ImageCapture,
         hashes: &ContentHashes,
     ) -> Result<NewClipboardItem, String> {
-        let byte_size = data.len() as i64;
+        let byte_size = capture.byte_size as i64;
+        let image_width = i64::from(capture.width);
+        let image_height = i64::from(capture.height);
 
-        let filename = format!("{}.png", &hashes.content_hash[..16]);
+        let filename = format!("{}.png", &hashes.content_hash[..32]);
         let image_path = self.images_path.join(&filename);
         let image_path_str = image_path.to_string_lossy().to_string();
 
-        let (image_width, image_height) = self.extract_image_dimensions(&data)?;
         debug!(
             "Processing image: {}x{}, {} bytes, hash={}",
             image_width,
             image_height,
             byte_size,
-            &hashes.content_hash[..16]
+            &hashes.content_hash[..32]
         );
 
-        // 同步写入文件，确保插入数据库前文件已就绪（异步写入会引发竞态）
-        if let Err(e) = std::fs::write(&image_path, &data) {
-            return Err(format!("Failed to save image: {}", e));
+        if image_path.exists() {
+            let _ = std::fs::remove_file(&capture.temp_path);
+        } else if let Err(e) = std::fs::rename(&capture.temp_path, &image_path) {
+            let _ = std::fs::remove_file(&capture.temp_path);
+            return Err(format!("Failed to save image: {e}"));
         }
         debug!("Saved image to {:?}", image_path);
+
+        // 处理 DIB 伴侣文件
+        if let Some(ref dib_temp) = capture.dib_path {
+            let dib_filename = format!("{}.dib", &hashes.content_hash[..32]);
+            let dib_target = self.images_path.join(&dib_filename);
+            if dib_target.exists() {
+                let _ = std::fs::remove_file(dib_temp);
+            } else if std::fs::rename(dib_temp, &dib_target).is_ok() {
+                debug!("Saved DIB companion to {:?}", dib_target);
+            }
+        }
 
         Ok(NewClipboardItem {
             content_type: ContentType::Image,
@@ -619,46 +817,49 @@ impl ClipboardHandler {
         })
     }
 
-    fn extract_image_dimensions(&self, data: &[u8]) -> Result<(i64, i64), String> {
-        let (w, h) = ImageReader::new(std::io::Cursor::new(data))
-            .with_guessed_format()
-            .map_err(|e| format!("Failed to guess image format: {}", e))?
-            .into_dimensions()
-            .map_err(|e| format!("Failed to read image dimensions: {}", e))?;
-
-        Ok((w as i64, h as i64))
-    }
-
     fn process_files(
         &self,
-        files: Vec<String>,
+        capture: FileCaptureData,
         hashes: &ContentHashes,
+        max_stage_bytes: usize,
     ) -> Result<NewClipboardItem, String> {
         use std::path::Path;
-        debug!("Processing {} file(s)", files.len());
+        debug!("Processing {} file(s)", capture.paths.len());
 
-        // 仅计算普通文件大小（目录开销大且意义有限）
-        let byte_size: i64 = files
+        let byte_size: i64 = capture
+            .paths
             .iter()
             .filter_map(|f| {
                 let path = Path::new(f);
                 if path.is_file() {
                     std::fs::metadata(path).ok().map(|m| m.len() as i64)
                 } else {
-                    None // 跳过目录
+                    None
                 }
             })
             .sum();
 
-        let preview = if files.len() == 1 {
-            files[0].clone()
+        let preview = if capture.paths.len() == 1 {
+            capture.paths[0].clone()
+        } else if capture.paths.is_empty() {
+            "[文件]".to_string()
         } else {
-            format!("{} files", files.len())
+            format!("{} files", capture.paths.len())
         };
+
+        let staged_dir = self
+            .images_path
+            .parent()
+            .unwrap_or(&self.images_path)
+            .join("staged")
+            .join(&hashes.content_hash[..8.min(hashes.content_hash.len())]);
+        let payload = file_clipboard::build_payload(&capture, &staged_dir, max_stage_bytes as u64);
+        let file_payload = Some(file_clipboard::encode_payload(&payload));
 
         Ok(NewClipboardItem {
             content_type: ContentType::Files,
-            file_paths: Some(files),
+            file_paths: Some(capture.paths),
+            file_payload,
             content_hash: hashes.content_hash.clone(),
             semantic_hash: hashes.semantic_hash.clone(),
             preview: Some(preview),
@@ -673,6 +874,35 @@ impl ClipboardHandler {
             format!("{}...", &trimmed[..idx])
         } else {
             trimmed.to_string()
+        }
+    }
+}
+
+fn hash_file_into_hasher(hasher: &mut Hasher, path: &Path) -> Result<(), String> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("Failed to open image file for hash: {e}"))?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Failed to read image file for hash: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(())
+}
+
+/// 清理 images/captures 目录中的残留临时文件
+pub fn cleanup_stale_capture_files(capture_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(capture_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "tmp") {
+            std::fs::remove_file(path).ok();
         }
     }
 }

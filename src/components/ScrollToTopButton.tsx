@@ -1,6 +1,5 @@
 import { useState, useRef } from "react";
 import { ArrowUp16Regular } from "@fluentui/react-icons";
-import { logError } from "@/lib/logger";
 import { cn } from "@/lib/utils";
 
 const STORAGE_KEY = "scroll-to-top-pos";
@@ -11,15 +10,13 @@ interface AnchoredPos { side: Side; bottom: number }
 
 function loadAnchor(): AnchoredPos {
   try {
-    const p = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "");
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return { side: "right", bottom: MARGIN };
+    const p = JSON.parse(raw);
     if ((p.side === "left" || p.side === "right") && typeof p.bottom === "number") return p;
-  } catch (error) {
-    logError("Failed to parse scroll-to-top anchor, reset to default:", error);
-    try {
-      localStorage.removeItem(STORAGE_KEY);
-    } catch (removeError) {
-      logError("Failed to clear invalid scroll-to-top anchor:", removeError);
-    }
+  } catch {
+    // corrupted value — clear and fall back to default
+    try { localStorage.removeItem(STORAGE_KEY); } catch {}
   }
   return { side: "right", bottom: MARGIN };
 }
@@ -103,17 +100,17 @@ export function ScrollToTopButton({ visible, onScrollToTop }: ScrollToTopButtonP
       style={style}
       className={cn(
         "absolute z-10",
-        snapping ? "transition-all duration-300 ease-out" : "transition-opacity duration-200",
+        snapping ? "transition-all duration-300 ease-out" : "transition-surface",
         visible
           ? "opacity-100 pointer-events-auto"
           : "opacity-0 pointer-events-none",
       )}
     >
-      <div className="flex flex-col items-center gap-0.5 rounded-lg border bg-background/95 backdrop-blur-sm shadow-md p-1">
+      <div className="flex flex-col items-center gap-0.5 rounded-md border surface-glass elevation-control p-1">
         {/* 回到顶部 */}
         <button
           onClick={onScrollToTop}
-          className="w-7 h-7 rounded-md flex items-center justify-center text-primary hover:bg-accent transition-colors"
+          className="w-7 h-7 rounded-md flex items-center justify-center text-primary hover:bg-accent transition-surface"
 
         >
           <ArrowUp16Regular className="w-4 h-4" />
@@ -126,7 +123,7 @@ export function ScrollToTopButton({ visible, onScrollToTop }: ScrollToTopButtonP
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={onPointerUp}
-          className="w-7 h-5 rounded-md flex items-center justify-center cursor-move text-muted-foreground/50 hover:text-muted-foreground hover:bg-accent transition-colors touch-none"
+          className="w-7 h-5 rounded-md flex items-center justify-center cursor-move text-muted-foreground/50 hover:text-muted-foreground hover:bg-accent transition-surface touch-none"
 
         >
           <svg width="10" height="9" viewBox="0 0 10 9" fill="currentColor">

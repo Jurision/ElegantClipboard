@@ -8,7 +8,7 @@ English | [中文](README.md)
   <img src="src-tauri/icons/icon.png" alt="ElegantClipboard" width="128" height="128">
 </p>
 <p align="center">
-  Low footprint · High performance · Modern · Fully local offline clipboard.
+  Low footprint · High performance · Modern · Privacy first clipboard.
 </p>
 
 
@@ -56,12 +56,13 @@ Hover text preview shares the same preview position and hover preview delay sett
 
 ## Design Philosophy
 
-**Low footprint · High performance · Modern · Fully local offline**
+**Low footprint · High performance · Modern · Privacy first**
 
 - **Low footprint** - Tray resident, non-intrusive to core workflow, window doesn't steal focus, monitoring only when visible
 - **High performance** - Optimized LIKE search (CJK text support), virtual list for 10k+ records, async image processing, content hash deduplication
 - **Modern** - Tauri 2.0 + React 19 + Tailwind CSS 4, type-safe, elegant architecture
-- **Fully local offline** - Data stored locally, no network requests, no cloud sync, privacy first
+- **Privacy first** - Data stored locally by default, optional WebDAV self-hosted sync, privacy in user's hands
+- **Multilingual UI** - Simplified Chinese / English / Traditional Chinese, switch in settings, synced across windows
 
 ## Features
 
@@ -81,7 +82,7 @@ See [FEATURES_EN.md](FEATURES_EN.md) for complete feature list and terminology.
 | Shortcut | Action |
 |----------|--------|
 | `↑` / `↓` | Navigate up/down |
-| `←` / `→` | Switch tab (All/Text/Image/File/Favorites) |
+| `←` / `→` | Switch tab (All / Text / Other) |
 | `Enter` | Paste selected item |
 | `Shift+Enter` | Paste as plain text |
 | `Delete` | Delete selected item |
@@ -105,7 +106,7 @@ See [FEATURES_EN.md](FEATURES_EN.md) for complete feature list and terminology.
 | **Hash** | BLAKE3 (content deduplication) |
 | **Locking** | parking_lot (high-performance Mutex/RwLock) |
 | **Parallel** | rayon (parallel file checking) |
-| **Clipboard** | clipboard-master + arboard + clipboard-rs |
+| **Clipboard** | clipboard-rs (text / HTML / RTF / image / files / watcher) |
 | **Window Effects** | window-vibrancy (Mica/Acrylic/Tabbed) |
 | **Keyboard Simulation** | enigo |
 | **Input Monitoring** | Win32 LL Hook (WH_MOUSE_LL + WH_KEYBOARD_LL, only when window visible) |
@@ -139,7 +140,7 @@ scoop install elegantclipboard
 #### Requirements
 
 - Node.js 18+ (LTS recommended)
-- Rust 1.85+ (Rust edition 2024)
+- Rust 1.96+ (Rust edition 2024)
 - Windows 10/11
 
 #### Build Steps
@@ -167,6 +168,10 @@ npm run tauri build -- --target aarch64-pc-windows-msvc
 
 # Code check
 npm run lint
+
+# Unit/component/perf tests
+make test
+# or: npx vitest run
 ```
 
 Notes:
@@ -190,18 +195,19 @@ git push origin v0.5.0
 
 ## Data Storage
 
-Default storage location (configurable in settings):
+Data is stored in the **application installation directory**:
 
 | Type | Path |
-|------|------|
-| Config | `%LOCALAPPDATA%\ElegantClipboard\config.json` |
-| Database | `<data dir>\clipboard.db` |
-| Image Cache | `<data dir>\images\` |
+|---|---|
+| Config | `<install dir>\config.json` |
+| Database | `<install dir>\clipboard.db` |
+| Image Cache | `<install dir>\images\` |
+| Log | `<install dir>\app.log` |
+
+You can change the default data path in Settings → General → Data storage location. Data migration is supported.
+
+The installer version writes to the install directory and requires admin privileges. The portable version (no `uninstall.exe` beside the exe) can read and write in the exe directory normally.
 
 ## License
 
 [MIT License](LICENSE)
-
-## Author
-
-**ASLant** - [@Y-ASLant](https://github.com/Y-ASLant)

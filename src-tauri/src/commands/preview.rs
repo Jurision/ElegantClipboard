@@ -9,6 +9,12 @@ static IMAGE_PREVIEW_TOKEN: AtomicU64 = AtomicU64::new(0);
 static TEXT_PREVIEW_TOKEN: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
+fn image_preview_window_effect(_requested_effect: Option<&str>) -> &'static str {
+    // Image previews are large transparent canvases; DWM materials fill the whole canvas.
+    "none"
+}
+
+#[inline]
 fn promote_preview_token(slot: &AtomicU64, token: u64) -> bool {
     slot.fetch_max(token, Ordering::AcqRel);
     slot.load(Ordering::Acquire) == token
@@ -35,27 +41,48 @@ pub fn allocate_text_preview_lease() -> u64 {
 }
 
 pub(crate) fn force_hide_image_preview<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    invalidate_all_preview_tokens(&IMAGE_PREVIEW_TOKEN);
-    if let Some(window) = app.get_webview_window("image-preview") {
-        let _ = window.hide();
-        let _ = window.emit("image-preview-clear", ());
-        tracing::debug!("image-preview force hidden");
+    let run = |app: &tauri::AppHandle<R>| {
+        invalidate_all_preview_tokens(&IMAGE_PREVIEW_TOKEN);
+        if let Some(window) = app.get_webview_window("image-preview") {
+            let _ = window.hide();
+            let _ = window.emit("image-preview-clear", ());
+            tracing::debug!("image-preview force hidden");
+        }
+    };
+    if crate::main_thread::is_main_thread() {
+        run(app);
+    } else {
+        let app = app.clone();
+        let _ = crate::main_thread::run_on_ui_thread(&app.clone(), move || run(&app));
     }
 }
 
 pub(crate) fn force_hide_text_preview<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
-    invalidate_all_preview_tokens(&TEXT_PREVIEW_TOKEN);
-    TEXT_PREVIEW_UPDATE_SEQ.fetch_add(1, Ordering::AcqRel);
-    if let Some(window) = app.get_webview_window("text-preview") {
-        let _ = window.hide();
-        let _ = window.emit("text-preview-clear", ());
-        tracing::debug!("text-preview force hidden");
+    let run = |app: &tauri::AppHandle<R>| {
+        invalidate_all_preview_tokens(&TEXT_PREVIEW_TOKEN);
+        TEXT_PREVIEW_UPDATE_SEQ.fetch_add(1, Ordering::AcqRel);
+        if let Some(window) = app.get_webview_window("text-preview") {
+            let _ = window.hide();
+            let _ = window.emit("text-preview-clear", ());
+            tracing::debug!("text-preview force hidden");
+        }
+    };
+    if crate::main_thread::is_main_thread() {
+        run(app);
+    } else {
+        let app = app.clone();
+        let _ = crate::main_thread::run_on_ui_thread(&app.clone(), move || run(&app));
     }
 }
 
 #[tauri::command]
 pub fn get_app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+pub fn get_build_time() -> String {
+    env!("BUILD_TIME").to_string()
 }
 
 #[tauri::command]
@@ -71,12 +98,19 @@ pub async fn show_image_preview(
     win_width: f64,
     win_height: f64,
     align: Option<String>,
+    theme: Option<String>,
+    sharp_corners: Option<bool>,
+    color_theme: Option<String>,
+    system_accent: Option<String>,
+    window_effect: Option<String>,
+    ui_font_family: Option<String>,
     token: Option<u64>,
 ) -> Result<(), String> {
     let token = token.unwrap_or(0);
     if token != 0 && !promote_preview_token(&IMAGE_PREVIEW_TOKEN, token) {
         return Ok(());
     }
+    let image_window_effect = image_preview_window_effect(window_effect.as_deref());
 
     // 守卫：主窗必须可见，否则拒绝显示预览。
     // 防御悬停倒计时与主窗关闭之间的竞态：即便 token 巧合匹配通过 promote，
@@ -110,8 +144,9 @@ pub async fn show_image_preview(
         .focused(false)
         .visible(false)
         .build()
-        .map_err(|e| format!("创建预览窗口失败: {}", e))?
+        .map_err(|e| format!("创建预览窗口失败: {e}"))?
     };
+    apply_preview_window_effect(&window, Some(image_window_effect));
 
     if token != 0 && !is_preview_token_current(&IMAGE_PREVIEW_TOKEN, token) {
         return Ok(());
@@ -145,6 +180,12 @@ pub async fn show_image_preview(
             "height": img_height,
             "offsetY": offset_y,
             "align": align.as_deref().unwrap_or("left"),
+            "theme": theme.as_deref().unwrap_or("light"),
+            "sharpCorners": sharp_corners.unwrap_or(false),
+            "colorTheme": color_theme.as_deref().unwrap_or("default"),
+            "systemAccent": system_accent,
+            "windowEffect": image_window_effect,
+            "uiFontFamily": ui_font_family,
         }),
     );
 
@@ -196,7 +237,10 @@ pub async fn show_text_preview(
     align: Option<String>,
     theme: Option<String>,
     sharp_corners: Option<bool>,
+    color_theme: Option<String>,
+    system_accent: Option<String>,
     window_effect: Option<String>,
+    ui_font_family: Option<String>,
     font_family: Option<String>,
     font_size: Option<f64>,
     token: Option<u64>,
@@ -242,7 +286,7 @@ pub async fn show_text_preview(
         .focused(false)
         .visible(false)
         .build()
-        .map_err(|e| format!("创建文本预览窗口失败: {}", e))?;
+        .map_err(|e| format!("创建文本预览窗口失败: {e}"))?;
 
         // 应用窗口特效，与主窗口保持一致
         apply_preview_window_effect(&w, window_effect.as_deref());
@@ -272,6 +316,10 @@ pub async fn show_text_preview(
         "align": align.as_deref().unwrap_or("left"),
         "theme": theme.as_deref().unwrap_or("light"),
         "sharpCorners": sharp_corners.unwrap_or(false),
+        "colorTheme": color_theme.as_deref().unwrap_or("default"),
+        "systemAccent": system_accent,
+        "windowEffect": window_effect.as_deref().unwrap_or("none"),
+        "uiFontFamily": ui_font_family,
         "fontFamily": font_family,
         "fontSize": font_size,
     });
@@ -326,7 +374,7 @@ pub async fn hide_text_preview(app: tauri::AppHandle, token: Option<u64>) {
 
 #[tauri::command]
 pub async fn open_text_editor_window(app: tauri::AppHandle, id: i64) -> Result<(), String> {
-    let label = format!("text-editor-{}", id);
+    let label = format!("text-editor-{id}");
 
     if let Some(window) = app.get_webview_window(&label) {
         let _ = window.unminimize();
@@ -338,7 +386,7 @@ pub async fn open_text_editor_window(app: tauri::AppHandle, id: i64) -> Result<(
     let window = tauri::WebviewWindowBuilder::new(
         &app,
         &label,
-        tauri::WebviewUrl::App(format!("/editor?id={}", id).into()),
+        tauri::WebviewUrl::App(format!("/editor?id={id}").into()),
     )
     .title("编辑")
     .inner_size(600.0, 460.0)
@@ -350,7 +398,7 @@ pub async fn open_text_editor_window(app: tauri::AppHandle, id: i64) -> Result<(
     .resizable(true)
     .center()
     .build()
-    .map_err(|e| format!("创建编辑器窗口失败: {}", e))?;
+    .map_err(|e| format!("创建编辑器窗口失败: {e}"))?;
 
     let _ = window;
     Ok(())
@@ -366,45 +414,39 @@ pub fn is_log_to_file_enabled() -> bool {
     AppConfig::load().is_log_to_file()
 }
 
-/// 为预览窗口应用系统级窗口特效（Acrylic/Mica/Tabbed）
+/// 主窗口切换窗口特效时，同步已打开的预览 WebView 的 DWM 背景
+#[tauri::command]
+pub fn sync_preview_window_effects(app: tauri::AppHandle, window_effect: Option<String>) {
+    let effect = window_effect.as_deref();
+    if let Some(w) = app.get_webview_window("text-preview") {
+        apply_preview_window_effect(&w, effect);
+    }
+    if let Some(w) = app.get_webview_window("image-preview") {
+        apply_preview_window_effect(&w, Some(image_preview_window_effect(effect)));
+    }
+}
+
+/// 为预览窗口应用系统级窗口特效（Acrylic/Mica/Tabbed）；`none` 时清除 DWM 并恢复 layered
 #[cfg(target_os = "windows")]
 fn apply_preview_window_effect(window: &tauri::WebviewWindow, effect: Option<&str>) {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, SetWindowLongW, SetWindowPos, WS_EX_LAYERED,
-    };
-
-    let effect = match effect {
-        Some(e) if e != "none" => e,
-        _ => return,
-    };
 
     let Ok(raw_hwnd) = window.hwnd() else { return };
-    let hwnd = HWND(raw_hwnd.0 as *mut _);
+    let hwnd = HWND(raw_hwnd.0.cast());
 
-    // 移除 WS_EX_LAYERED 支持合成特效
-    unsafe {
-        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-        if (ex_style as u32) & WS_EX_LAYERED.0 != 0 {
-            SetWindowLongW(
-                hwnd,
-                GWL_EXSTYLE,
-                ((ex_style as u32) & !WS_EX_LAYERED.0) as i32,
-            );
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-        }
+    let effect_name = effect.unwrap_or("none");
+    let is_effect = effect_name != "none";
+    super::window_utils::set_ws_ex_layered(hwnd, !is_effect);
+
+    let _ = window_vibrancy::clear_mica(window);
+    let _ = window_vibrancy::clear_acrylic(window);
+    let _ = window_vibrancy::clear_tabbed(window);
+
+    if !is_effect {
+        return;
     }
 
-    let result = match effect {
+    let result = match effect_name {
         "mica" => window_vibrancy::apply_mica(window, None),
         "acrylic" => window_vibrancy::apply_acrylic(window, Some((0, 0, 0, 0))),
         "tabbed" => window_vibrancy::apply_tabbed(window, None),
@@ -412,12 +454,31 @@ fn apply_preview_window_effect(window: &tauri::WebviewWindow, effect: Option<&st
     };
 
     if let Err(e) = result {
-        tracing::debug!("Preview window effect '{}' failed: {}", effect, e);
+        tracing::debug!("Preview window effect '{}' failed: {}", effect_name, e);
+        super::window_utils::set_ws_ex_layered(hwnd, true);
     }
 }
 
 #[cfg(not(target_os = "windows"))]
 fn apply_preview_window_effect(_window: &tauri::WebviewWindow, _effect: Option<&str>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_preview_forces_transparent_window_effect() {
+        for requested in [
+            Some("mica"),
+            Some("acrylic"),
+            Some("tabbed"),
+            Some("none"),
+            None,
+        ] {
+            assert_eq!(image_preview_window_effect(requested), "none");
+        }
+    }
+}
 
 #[tauri::command]
 pub fn set_log_to_file(enabled: bool) -> Result<(), String> {
@@ -432,4 +493,16 @@ pub fn get_log_file_path() -> String {
         .get_log_path()
         .to_string_lossy()
         .to_string()
+}
+
+#[tauri::command]
+pub fn open_log_file() -> Result<(), String> {
+    let log_path = AppConfig::load().get_log_path();
+    if let Some(parent) = log_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    if !log_path.exists() {
+        std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
+    }
+    tauri_plugin_opener::open_path(&log_path, None::<&str>).map_err(|e| e.to_string())
 }

@@ -12,11 +12,16 @@ import { ScrollToTopButton } from "@/components/ScrollToTopButton";
 import { Separator } from "@/components/ui/separator";
 import { focusWindowImmediately } from "@/hooks/useInputFocus";
 import { useSortableList } from "@/hooks/useSortableList";
-import { GROUPS } from "@/lib/constants";
+import { useTranslation } from "@/i18n";
+import { GROUP_VALUES } from "@/lib/constants";
 import { logError } from "@/lib/logger";
 import { useClipboardStore, ClipboardItem } from "@/stores/clipboard";
 import { useUISettings } from "@/stores/ui-settings";
 import { ClipboardItemCard } from "./ClipboardItemCard";
+import {
+  MasonryVirtualView,
+  type MasonryVirtualViewHandle,
+} from "./MasonryVirtualView";
 import type { OverlayScrollbars } from "overlayscrollbars";
 
 interface SortableClipboardItem extends ClipboardItem {
@@ -30,15 +35,15 @@ interface ClipboardListProps {
 // Virtuoso scrollSeek 占位符 — 快速滚动时替代完整卡片，接收精确高度避免布局抖动
 const ScrollSeekPlaceholder = ({ height }: { height: number }) => (
   <div style={{ height }} className="px-2 pb-2">
-    <div className="rounded-lg border bg-card overflow-hidden px-3 py-2.5 h-full">
+    <div className="rounded-md border bg-card overflow-hidden px-3 py-2.5 h-full">
       <div className="space-y-1.5">
-        <div className="h-4 bg-muted rounded w-4/5" />
-        <div className="h-3.5 bg-muted/70 rounded w-3/5" />
-        <div className="h-3 bg-muted/50 rounded w-2/5" />
+        <div className="h-4 bg-muted rounded-md w-4/5" />
+        <div className="h-3.5 bg-muted-surface-strong rounded-md w-3/5" />
+        <div className="h-3 bg-muted-surface rounded-md w-2/5" />
       </div>
       <div className="flex items-center gap-1.5 mt-1.5">
-        <div className="h-3 bg-muted/40 rounded w-16" />
-        <div className="h-3 bg-muted/40 rounded w-12" />
+        <div className="h-3 bg-muted-surface-subtle rounded-md w-16" />
+        <div className="h-3 bg-muted-surface-subtle rounded-md w-12" />
       </div>
     </div>
   </div>
@@ -49,7 +54,7 @@ const OS_OPTIONS = {
   scrollbars: {
     theme: "os-theme-custom",
     visibility: "auto",
-    autoHide: "scroll",
+    autoHide: "leave",
     autoHideDelay: 1000,
   },
   overflow: {
@@ -61,16 +66,18 @@ const OS_OPTIONS = {
 const VIRTUOSO_INCREASE_VIEWPORT = { top: 400, bottom: 400 } as const;
 
 const VIRTUOSO_SCROLL_SEEK_CONFIG = {
-  enter: (velocity: number) => Math.abs(velocity) > 2000,
-  exit: (velocity: number) => Math.abs(velocity) < 500,
+  enter: (velocity: number) => Math.abs(velocity) > 800,
+  exit: (velocity: number) => Math.abs(velocity) < 300,
 } as const;
 
 const VIRTUOSO_COMPONENTS = { ScrollSeekPlaceholder } as const;
 
 export function ClipboardList({ searchInputRef }: ClipboardListProps) {
+  const { t } = useTranslation();
   const listenerRef = useRef<(() => void) | null>(null);
   const scrollerRef = useRef<HTMLElement | null>(null);
   const virtuosoRef = useRef<VirtuosoHandle>(null);
+  const masonryRef = useRef<MasonryVirtualViewHandle>(null);
   const osInstanceRef = useRef<OverlayScrollbars | null>(null);
   const focusSearchInFlightRef = useRef<Promise<void> | null>(null);
   const [customScrollParent, setCustomScrollParent] =
@@ -113,6 +120,10 @@ export function ClipboardList({ searchInputRef }: ClipboardListProps) {
   );
   const cardMaxLines = useUISettings((s) => s.cardMaxLines);
   const cardDensity = useUISettings((s) => s.cardDensity);
+  const listLayout = useUISettings((s) => s.listLayout);
+  const imageMaxHeight = useUISettings((s) => s.imageMaxHeight);
+  const imageAutoHeight = useUISettings((s) => s.imageAutoHeight);
+  const isMasonry = listLayout === "masonry";
 
   useEffect(() => {
     // 组件挂载时加载数据
@@ -212,7 +223,19 @@ export function ClipboardList({ searchInputRef }: ClipboardListProps) {
   } = useSortableList({
     items: renderedItems,
     onDragEnd: handleDragEnd,
+    layout: listLayout,
   });
+
+  const scrollToClipboardIndex = useCallback(
+    (index: number, behavior: "auto" | "smooth" = "auto") => {
+      if (isMasonry) {
+        masonryRef.current?.scrollToIndex(index, behavior);
+        return;
+      }
+      virtuosoRef.current?.scrollToIndex({ index, align: "center", behavior });
+    },
+    [isMasonry],
+  );
 
   // 拖拽时接管滚轮事件 - QuickClipboard 优化
   useEffect(() => {
@@ -256,12 +279,47 @@ export function ClipboardList({ searchInputRef }: ClipboardListProps) {
 
   // 回到顶部（使用 Virtuoso scrollToIndex API）
   const scrollToTop = useCallback((smooth = false) => {
-    virtuosoRef.current?.scrollToIndex({
-      index: 0,
-      align: "start",
-      behavior: smooth ? "smooth" : "auto",
-    });
-  }, []);
+    if (isMasonry) {
+      const el = customScrollParent;
+      if (!el) return;
+      if (!smooth) {
+        el.scrollTop = 0;
+        return;
+      }
+      const start = el.scrollTop;
+      if (start <= 0) return;
+      const duration = Math.min(300, start / 10);
+      const startTime = performance.now();
+      const easeOut = (t: number) => 1 - (1 - t) * (1 - t);
+      const tick = (now: number) => {
+        const elapsed = now - startTime;
+        const progress = Math.min(1, elapsed / duration);
+        el.scrollTop = start * (1 - easeOut(progress));
+        if (progress < 1) requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+      return;
+    }
+    if (!smooth) {
+      virtuosoRef.current?.scrollToIndex({ index: 0, align: "start", behavior: "auto" });
+      return;
+    }
+    // 快速平滑滚动：150ms 内完成，比浏览器原生 smooth 快得多
+    const el = customScrollParent;
+    if (!el) { virtuosoRef.current?.scrollToIndex({ index: 0, align: "start", behavior: "auto" }); return; }
+    const start = el.scrollTop;
+    if (start <= 0) return;
+    const duration = Math.min(300, start / 10);
+    const startTime = performance.now();
+    const easeOut = (t: number) => 1 - (1 - t) * (1 - t);
+    const tick = (now: number) => {
+      const elapsed = now - startTime;
+      const progress = Math.min(1, elapsed / duration);
+      el.scrollTop = start * (1 - easeOut(progress));
+      if (progress < 1) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }, [customScrollParent, isMasonry]);
 
   // 窗口重新打开时重置滚动位置
   useEffect(() => {
@@ -315,16 +373,16 @@ export function ClipboardList({ searchInputRef }: ClipboardListProps) {
           if (!useUISettings.getState().showCategoryFilter) break;
           if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
           const { selectedGroup, setSelectedGroup } = useClipboardStore.getState();
-          const curIdx = GROUPS.findIndex((g) => g.value === selectedGroup);
-          if (curIdx > 0) setSelectedGroup(GROUPS[curIdx - 1].value);
+          const curIdx = GROUP_VALUES.findIndex((g) => g.value === selectedGroup);
+          if (curIdx > 0) setSelectedGroup(GROUP_VALUES[curIdx - 1].value);
           break;
         }
         case "ArrowRight": {
           if (!useUISettings.getState().showCategoryFilter) break;
           if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
           const { selectedGroup, setSelectedGroup } = useClipboardStore.getState();
-          const curIdx = GROUPS.findIndex((g) => g.value === selectedGroup);
-          if (curIdx < GROUPS.length - 1) setSelectedGroup(GROUPS[curIdx + 1].value);
+          const curIdx = GROUP_VALUES.findIndex((g) => g.value === selectedGroup);
+          if (curIdx < GROUP_VALUES.length - 1) setSelectedGroup(GROUP_VALUES[curIdx + 1].value);
           break;
         }
         case "ArrowUp": {
@@ -346,7 +404,7 @@ export function ClipboardList({ searchInputRef }: ClipboardListProps) {
           else if (cur === -1) next = 0;
           if (next !== cur) {
             setActiveIndex(next);
-            virtuosoRef.current?.scrollToIndex({ index: next, align: "center", behavior: "auto" });
+            scrollToClipboardIndex(next);
           }
           break;
         }
@@ -357,7 +415,7 @@ export function ClipboardList({ searchInputRef }: ClipboardListProps) {
           if (cur < downItems.length - 1) {
             const next = cur + 1;
             setActiveIndex(next);
-            virtuosoRef.current?.scrollToIndex({ index: next, align: "center", behavior: "auto" });
+            scrollToClipboardIndex(next);
           }
           break;
         }
@@ -383,7 +441,7 @@ export function ClipboardList({ searchInputRef }: ClipboardListProps) {
         }
       }
     },
-    [setActiveIndex, pasteContent, pasteAsPlainText, deleteItem, focusSearchInput],
+    [setActiveIndex, pasteContent, pasteAsPlainText, deleteItem, focusSearchInput, scrollToClipboardIndex],
   );
 
   // DOM keydown（窗口聚焦时）
@@ -418,12 +476,11 @@ export function ClipboardList({ searchInputRef }: ClipboardListProps) {
     return () => document.removeEventListener("keydown", handleKeyDown);
   }, [handleNavKey, searchInputRef]);
 
-  // Tauri 键盘钩子事件（窗口无需聚焦，聚焦时跳过避免重复）
+  // 后端钩子：主窗口非 OS 前台时拦截方向键并 emit（Rust 侧 fg==main 时不 emit，故无需 hasFocus 守卫）
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let disposed = false;
     listen<{ key: string; shift: boolean }>("keyboard-nav", (event) => {
-      if (document.hasFocus()) return;
       handleNavKey(event.payload.key, event.payload.shift);
     }).then((fn) => {
       if (disposed) fn(); else unlisten = fn;
@@ -455,9 +512,10 @@ export function ClipboardList({ searchInputRef }: ClipboardListProps) {
 
       const showSeparator = index === pinnedCount && pinnedCount > 0;
 
-      const densityPb = cardDensity === "compact" ? "pb-1" : cardDensity === "spacious" ? "pb-3" : "pb-2";
+      const DENSITY_PADDING: Record<string, string> = { compact: "pb-1", spacious: "pb-3", standard: "pb-2" };
+      const densityPb = DENSITY_PADDING[cardDensity] ?? "pb-2";
       return (
-        <div className={`px-2 ${densityPb}${index === 0 ? ' pt-1.5' : ''}`}>
+        <div className={`px-2 ${densityPb}${index === 0 ? ' pt-1.5' : ''} list-item-enter`}>
           {showSeparator && <Separator className="mb-2" />}
           <ClipboardItemCard item={item} index={index} showBadge={showSlotBadges} sortId={item._sortId} />
         </div>
@@ -471,12 +529,24 @@ export function ClipboardList({ searchInputRef }: ClipboardListProps) {
     [renderedItems],
   );
 
+  const renderMasonryCard = useCallback(
+    (item: SortableClipboardItem, index: number) => (
+      <ClipboardItemCard
+        item={item}
+        index={index}
+        showBadge={showSlotBadges}
+        sortId={item._sortId}
+      />
+    ),
+    [showSlotBadges],
+  );
+
   if (isLoading && renderedItems.length === 0) {
     return (
       <div className="flex-1 flex items-center justify-center h-full">
         <div className="text-center space-y-3">
           <div className="w-8 h-8 border-2 border-primary border-t-transparent rounded-full animate-spin mx-auto" />
-          <p className="text-sm text-muted-foreground">加载中...</p>
+          <p className="text-sm text-muted-foreground">{t("clipboard.loading")}</p>
         </div>
       </div>
     );
@@ -491,14 +561,14 @@ export function ClipboardList({ searchInputRef }: ClipboardListProps) {
             <Search16Regular className="w-8 h-8 text-muted-foreground" />
           </div>
           <div className="space-y-1">
-            <p className="text-sm font-medium">未找到匹配的内容</p>
-            <p className="text-sm text-muted-foreground">试试其他关键词</p>
+            <p className="text-sm font-medium">{t("clipboard.searchEmptyTitle")}</p>
+            <p className="text-sm text-muted-foreground">{t("clipboard.searchEmptyDescription")}</p>
           </div>
           <button
             onClick={() => useClipboardStore.getState().resetView()}
-            className="text-xs text-primary hover:text-primary/80 hover:underline transition-colors"
+            className="text-xs text-primary hover:text-primary/80 hover:underline transition-surface"
           >
-            清除筛选
+            {t("clipboard.searchEmptyClearFilter")}
           </button>
         </div>
       </div>
@@ -513,9 +583,9 @@ export function ClipboardList({ searchInputRef }: ClipboardListProps) {
             <ClipboardMultiple16Regular className="w-8 h-8 text-muted-foreground" />
           </div>
           <div className="space-y-1">
-            <p className="text-sm font-medium">暂无剪贴板历史</p>
+            <p className="text-sm font-medium">{t("clipboard.emptyTitle")}</p>
             <p className="text-sm text-muted-foreground">
-              复制任意内容开始记录
+              {t("clipboard.emptyDescription")}
             </p>
           </div>
         </div>
@@ -535,7 +605,7 @@ export function ClipboardList({ searchInputRef }: ClipboardListProps) {
       modifiers={modifiers}
       measuring={measuring}
     >
-      <div className="h-full relative" style={{ maskImage: 'linear-gradient(to bottom, transparent, rgba(0,0,0,0.4) 2px, rgba(0,0,0,0.8) 4px, black 6px, black calc(100% - 10px), rgba(0,0,0,0.7) calc(100% - 6px), rgba(0,0,0,0.3) calc(100% - 3px), transparent)', WebkitMaskImage: 'linear-gradient(to bottom, transparent, rgba(0,0,0,0.4) 2px, rgba(0,0,0,0.8) 4px, black 6px, black calc(100% - 10px), rgba(0,0,0,0.7) calc(100% - 6px), rgba(0,0,0,0.3) calc(100% - 3px), transparent)' }}>
+      <div className="h-full relative scroll-fade-container">
         <OverlayScrollbarsComponent
           element="div"
           options={OS_OPTIONS}
@@ -544,9 +614,9 @@ export function ClipboardList({ searchInputRef }: ClipboardListProps) {
               osInstanceRef.current = instance;
               const viewport = instance.elements().viewport;
               setCustomScrollParent(viewport);
+              scrollerRef.current = viewport;
             },
           }}
-          defer
           style={{ height: "100%" }}
         >
           <SortableContext
@@ -554,6 +624,19 @@ export function ClipboardList({ searchInputRef }: ClipboardListProps) {
             strategy={strategy}
           >
             {customScrollParent && (
+              isMasonry ? (
+                <MasonryVirtualView
+                  ref={masonryRef}
+                  items={renderedItems}
+                  pinnedCount={pinnedCount}
+                  cardDensity={cardDensity}
+                  cardMaxLines={cardMaxLines}
+                  imageMaxHeight={imageMaxHeight}
+                  imageAutoHeight={imageAutoHeight}
+                  scrollParent={customScrollParent}
+                  renderCard={renderMasonryCard}
+                />
+              ) : (
               <Virtuoso
                 ref={virtuosoRef}
                 totalCount={renderedItems.length}
@@ -570,6 +653,7 @@ export function ClipboardList({ searchInputRef }: ClipboardListProps) {
                   }
                 }}
               />
+              )
             )}
           </SortableContext>
         </OverlayScrollbarsComponent>
@@ -601,7 +685,7 @@ export function ClipboardList({ searchInputRef }: ClipboardListProps) {
         style={{ cursor: "move" }}
       >
         {activeItemData && (
-          <div className="shadow-xl">
+          <div className="elevation-overlay">
             <ClipboardItemCard
               item={activeItemData}
               index={-1}

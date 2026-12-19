@@ -2,6 +2,31 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+## 编码原则
+
+### 1. 先想后写
+- 明确假设，不确定就问
+- 多种解法存在时，列出让用户选，不要默默挑一个
+- 有更简单的方案就说出来，该 push back 就 push back
+
+### 2. 极简优先
+- 只写解决问题的最少代码，不搞投机性设计
+- 单次使用的代码不抽象
+- 没要求的"灵活性""可配置"不加
+- 不可能发生的场景不处理
+- 200 行能 50 行搞定就重写
+
+### 3. 精准改动
+- 只动必须动的，不"顺手改进"周边代码
+- 匹配现有风格，哪怕你会写得不一样
+- 自己引入的孤儿（未使用导入/变量/函数）自己清
+- 不删与任务无关的已有死代码
+
+### 4. 目标驱动
+- 把任务转化为可验证的目标
+- 多步任务列出计划：`步骤 → 验证方式`
+- 先写测试复现问题，再修复，再验证通过
+
 ### 开发命令
 
 ```bash
@@ -31,11 +56,27 @@ npm run lint:fix
 
 # Rust 测试
 cd src-tauri && cargo test
+
+# Makefile 快捷命令（PowerShell）
+make check   # lint + tsc + cargo check
+make test    # vitest 前端测试 + cargo test 后端测试
+make build   # Tauri release 安装包
+make format  # eslint:fix + rustfmt
 ```
 
 ### 最近更新
 
+**v1.2.0 新功能 / 修复**：
+- **条目级自定义分组**：`group_id` 字段、组内排序、分组视图过滤；数据导入/导出含分组
+- **文件剪贴板高保真**：CF_HDROP 伴生格式捕获与还原，`file_payload` 字段、合并粘贴（`merge_paste`）
+- **升级修复 #125**：移除 `content_type` 数据库 CHECK 约束，避免旧库迁移时启动失败
+- **粘贴音效后端化**：卡片/合并/快捷键/路径粘贴统一触发；批量文件状态检查减少 IPC
+- **工具栏 WebDAV 同步按钮**；插件可用性 store 动态响应 WebDAV/翻译启用状态
+- **clipboard-rs v0.3.5 本地分叉**：CF_DIB 支持；URL 类型可编辑；RTF buffer 读写修复
+
 **v0.x 新功能**：
+- **界面国际化（i18n）**：默认简体中文，支持 English、繁體中文；设置 → 常规 → 界面语言；文案模块见 `src/i18n/`
+- **链接类型识别**：「其它」分类下新增 URL 类型，自动识别 http(s) 链接
 - **窗口毛玻璃特效**：支持 Mica / Acrylic / Tabbed 三种 Windows 11 DWM 背景特效，Win10 自动回退
 - **工具栏自定义**：可配置工具栏按钮的显示、隐藏和排序
 - **数据清理**：三级数据清理操作（清空历史 / 恢复默认配置 / 重置所有数据）
@@ -63,11 +104,16 @@ src/                    # React 前端
 ├── hooks/
 │   └── useSortableList.ts       # 拖拽排序 Hook
 ├── lib/
-│   ├── constants.ts             # 常量（工具栏按钮注册表等）
+│   ├── constants.ts             # 常量（工具栏按钮注册表等，文案走 i18n）
 │   ├── theme-applier.ts         # 主题/窗口特效应用器
 │   └── utils.ts                 # 工具函数
+├── i18n/                        # 国际化模块（见 src/i18n/README.md）
+│   ├── index.ts                 # 对外 API：useTranslation、t、initLocale
+│   ├── runtime.ts               # locale store + 多窗口 locale-changed 同步
+│   ├── messages/{zh-CN,en,zh-TW}/  # core + extended 合并为各语言树
+│   └── locales/*-ext.ts         # 扩展文案源（settings 各 Tab 等）
 ├── stores/            # Zustand 状态管理
-└── main.tsx           # 入口点（简单路由）
+└── main.tsx           # 入口点（initLocale 后渲染；简单路由）
 
 src-tauri/              # Rust 后端
 ├── src/
@@ -127,8 +173,7 @@ const items = await invoke<ClipboardItem[]>("get_clipboard_items", {
 **2. 服务模式（Service Pattern）**
 - 位置：`src-tauri/src/clipboard/monitor.rs`
 - `ClipboardMonitor` 管理剪贴板监控生命周期
-- 使用独立线程运行（`clipboard-master`）
-- 通过 Tauri 事件向前端推送更新：`app.emit("clipboard-updated", id)`
+- 使用独立线程运行（`clipboard-rs` ClipboardWatcherContext + worker 线程）
 
 **3. 状态管理**
 - **前端**：Zustand stores（`src/stores/`）
@@ -169,7 +214,41 @@ listen("clipboard-updated", (event) => { ... });
 import { emit, listen } from "@tauri-apps/api/event";
 emit("ui-settings-changed", state);
 listen("ui-settings-changed", (event) => { ... });
+
+// 界面语言切换（settings 键 language）
+emit("locale-changed", locale);
+listen("locale-changed", (event) => { ... });
 ```
+
+## 国际化（i18n）
+
+模块位置：`src/i18n/`（详见 `src/i18n/README.md`）
+
+**支持语言**：`zh-CN`（默认）、`en`、`zh-TW`
+
+**持久化**：数据库 `settings.language`；切换后通过 `locale-changed` 事件同步多窗口
+
+**用法**：
+```tsx
+import { useTranslation, t } from "@/i18n";
+
+function Component() {
+  const { t, locale, setLocale } = useTranslation();
+  return <span>{t("app.searchPlaceholder")}</span>;
+}
+
+// 非 React 上下文（如 constants.ts、format.ts）
+t("groups.all", { count: 3 });
+```
+
+**文案组织**：
+- `messages/{locale}/core.ts` — 主窗口、分组、工具栏等基础 key
+- `locales/{locale}-ext.ts` — 设置页、卡片 UI、对话框等扩展 key（经 `messages/.../extended.ts` 合并）
+- 新增 UI 字符串必须走 `t()`，三语同步添加 key
+
+**测试**：`src/test/setup.ts` 每个用例前重置 locale 为 `zh-CN`；组件测试应用 `t("key")` 断言，勿硬编码中文
+
+**未覆盖**：系统托盘菜单（`src-tauri/src/tray/mod.rs`）仍为硬编码中文
 
 ## 窗口配置
 
@@ -225,26 +304,32 @@ Windows 的注册表 `Run` 键会静默跳过需要 UAC 提权的程序，因此
 
 ## 数据存储
 
-- **配置文件**：`%LOCALAPPDATA%\ElegantClipboard\config.json`
-- **数据库**：`<数据目录>\clipboard.db`
-- **图片缓存**：`<数据目录>\images\`
+数据存储在**可执行文件所在目录**：
 
-配置文件支持自定义数据路径（`data_path` 字段），并支持数据迁移功能（`config.rs::migrate_data`）。
+| 类型 | 路径 |
+|---|---|
+| 配置文件 | `<安装目录>\config.json` |
+| 数据库 | `<安装目录>\clipboard.db` |
+| 图片缓存 | `<安装目录>\images\` |
+| 日志 | `<安装目录>\app.log` |
 
-## 数据库架构
+可在设置 → 常规 → 数据存储位置修改默认路径，支持数据迁移。
+
+安装版默认使用安装目录，需管理员权限写入；便携版（无 `uninstall.exe`）在 exe 同级目录可正常读写。
 
 位置：`src-tauri/src/database/schema.rs`
 
 **表结构**：
-- `clipboard_items` - 剪贴板历史
+- `clipboard_items` - 剪贴板历史（含 `group_id` 分组归属、`file_payload` 文件高保真数据）
+- `groups` - 自定义分组
 - `settings` - 键值对配置
 
 **特性**：
-- 内容哈希去重（`content_hash` UNIQUE 约束）
+- 内容哈希去重（`content_hash`；`content_type` 由应用层 `ContentType` 枚举约束，数据库无 CHECK）
 - 自动时间戳更新触发器
 - 性能索引：`created_at`、`is_pinned`、`is_favorite`、`content_type`、`sort_order`、`access_count`
 - 图片元数据：`image_width`、`image_height` 字段
-- 运行时字段：`files_valid`（文��有效性检查结果，不存储）
+- 运行时字段：`files_valid`（文件有效性检查结果，不存储）
 
 **搜索实现**：
 - 使用 SQL `LIKE` 查询，无需 FTS5
@@ -273,8 +358,7 @@ Windows 的注册表 `Run` 键会静默跳过需要 UAC 提权的程序，因此
 
 ## 剪贴板处理
 
-- **图片**：使用 `clipboard-rs`（更好的 Windows 支持）
-- **文本**：使用 `arboard`
+- **读写+监听**：统一使用 `clipboard-rs`（text / HTML / RTF / image / files / watcher）
 - **粘贴**：使用 `enigo` 模拟 Ctrl+V
 
 ## 关键依赖
@@ -285,8 +369,7 @@ Windows 的注册表 `Run` 键会静默跳过需要 UAC 提权的程序，因此
 - `rusqlite` - SQLite 数据库（bundled 特性）
 - `tokio` - 异步运行时
 - `rayon` - 并行处理（文件检查）
-- `clipboard-master` - 剪贴板监控
-- `clipboard-rs` / `arboard` - 剪贴板操作
+- `clipboard-rs` - 剪贴板读写+监听（统一库）
 - `enigo` - 键盘模拟粘贴
 - `window-vibrancy` - 窗口背景特效（Mica/Acrylic/Tabbed）
 - `parking_lot` - 高性能锁

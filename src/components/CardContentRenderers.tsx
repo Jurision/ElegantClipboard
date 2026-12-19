@@ -10,8 +10,11 @@ import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
 import { currentMonitor, getCurrentWindow } from "@tauri-apps/api/window";
 import { HighlightText } from "@/components/HighlightText";
+import { useTranslation } from "@/i18n";
 import { getFileNameFromPath, isImageFile } from "@/lib/format";
+import { createLeaseManager } from "@/lib/lease-manager";
 import { logError } from "@/lib/logger";
+import { getPreviewPresentation } from "@/lib/preview-presentation";
 import { cn } from "@/lib/utils";
 import { useClipboardStore } from "@/stores/clipboard";
 import { useUISettings } from "@/stores/ui-settings";
@@ -59,7 +62,7 @@ export const CardFooter = ({
       {index !== undefined && index >= 0 && !isDragOverlay && (
         <span
           className={cn(
-            "min-w-5 h-5 px-1.5 rounded-full bg-primary/10 flex items-center justify-center text-[10px] font-semibold text-primary transition-opacity duration-150",
+            "min-w-5 h-5 px-1.5 rounded-full bg-primary-subtle flex items-center justify-center text-micro font-semibold text-primary transition-opacity duration-150",
             showBadge ? "opacity-100" : "opacity-0",
           )}
         >
@@ -78,35 +81,7 @@ const MAX_SCALE_BOUNDED = 5.0;
 const MAX_SCALE_UNBOUNDED = 5.0;
 const BASE_PREVIEW_W = 600;
 const BASE_PREVIEW_H = 500;
-let imagePreviewLease = 0;
-let imagePreviewWanted = false;
-
-async function acquireImagePreviewLease(): Promise<number> {
-  // lease 由后端 IMAGE_PREVIEW_TOKEN 原子分配（与 invalidate 共享同一原子），
-  // 从结构上保证 invalidate 之后的旧 lease 必然 < 当前 TOKEN，promote 必失败。
-  const lease = await invoke<number>("allocate_image_preview_lease");
-  // 多个并发 invoke 解析顺序不确定，仅在分配值更大时更新本地最大值
-  if (lease > imagePreviewLease) {
-    imagePreviewLease = lease;
-  }
-  imagePreviewWanted = true;
-  return lease;
-}
-
-function revokeImagePreviewLease(lease: number): void {
-  if (imagePreviewLease === lease) {
-    imagePreviewLease += 1;
-    imagePreviewWanted = false;
-  }
-}
-
-function isImagePreviewLeaseCurrent(lease: number): boolean {
-  return imagePreviewLease === lease;
-}
-
-function isImagePreviewWanted(): boolean {
-  return imagePreviewWanted;
-}
+const imagePreviewLM = createLeaseManager("allocate_image_preview_lease");
 
 /** 预览窗口定位边界（物理像素） */
 interface PreviewBounds {
@@ -178,12 +153,14 @@ export async function getPreviewBounds(
   const leftSpace = physWinX - workX - physGap;
   const rightSpace = workX + workW - (physWinX + physMainW) - physGap;
 
-  const useLeft =
-    position === "left"
-      ? true
-      : position === "right"
-        ? false
-        : leftSpace >= rightSpace && leftSpace >= physMinW;
+  let useLeft: boolean;
+  if (position === "left") {
+    useLeft = true;
+  } else if (position === "right") {
+    useLeft = false;
+  } else {
+    useLeft = leftSpace >= rightSpace && leftSpace >= physMinW;
+  }
 
   if (useLeft) {
     return {
@@ -262,17 +239,24 @@ const ImagePreview = memo(function ImagePreview({
   onError,
   overlay,
   imagePath,
+  imageWidth,
+  imageHeight,
 }: {
   src: string;
   alt: string;
   onError: () => void;
   overlay?: React.ReactNode;
   imagePath?: string;
+  imageWidth?: number | null;
+  imageHeight?: number | null;
 }) {
   const imagePreviewEnabled = useUISettings((s) => s.imagePreviewEnabled);
   const previewUnboundedMode = useUISettings((s) => s.previewUnboundedMode);
   const previewZoomStep = useUISettings((s) => s.previewZoomStep);
   const previewPosition = useUISettings((s) => s.previewPosition);
+  const sharpCorners = useUISettings((s) => s.sharpCorners);
+  const windowEffect = useUISettings((s) => s.windowEffect);
+  const hoverPreviewDelay = useUISettings((s) => s.hoverPreviewDelay);
   const imageAutoHeight = useUISettings((s) => s.imageAutoHeight);
   const cardMaxLines = useUISettings((s) => s.cardMaxLines);
   const imageMaxHeight = useUISettings((s) => s.imageMaxHeight);
@@ -304,7 +288,7 @@ const ImagePreview = memo(function ImagePreview({
     previewReqIdRef.current += 1;
     const closingLease = previewLeaseRef.current;
     if (closingLease !== null) {
-      revokeImagePreviewLease(closingLease);
+      imagePreviewLM.revoke(closingLease);
       previewLeaseRef.current = null;
     }
     clearTimer();
@@ -339,9 +323,9 @@ const ImagePreview = memo(function ImagePreview({
   // 显示预览：有界模式用屏幕工作区，无界模式用固定大窗口
   const showPreview = useCallback(async (reqId: number, lease: number, path: string) => {
     if (!containerRef.current) return;
-    if (!previewHoveringRef.current || reqId !== previewReqIdRef.current || !isImagePreviewLeaseCurrent(lease)) return;
+    if (!previewHoveringRef.current || reqId !== previewReqIdRef.current || !imagePreviewLM.isCurrent(lease)) return;
     const bounds = await getPreviewBounds(previewPosition, containerRef.current);
-    if (!previewHoveringRef.current || reqId !== previewReqIdRef.current || !isImagePreviewLeaseCurrent(lease)) return;
+    if (!previewHoveringRef.current || reqId !== previewReqIdRef.current || !imagePreviewLM.isCurrent(lease)) return;
     const { imgNatural } = ps.current;
     const boundedMaxCssW = bounds.maxW / bounds.scale;
     const boundedMaxCssH = bounds.maxH / bounds.scale;
@@ -370,6 +354,7 @@ const ImagePreview = memo(function ImagePreview({
     ps.current.bounds = bounds;
     ps.current.windowCss = { w: windowCssW, h: windowCssH };
     const align = bounds.side === "left" ? "right" : "left";
+    const presentation = getPreviewPresentation();
     try {
       await invoke("show_image_preview", {
         imagePath: path,
@@ -381,13 +366,19 @@ const ImagePreview = memo(function ImagePreview({
         winWidth: winW,
         winHeight: winH,
         align,
+        theme: presentation.theme,
+        sharpCorners: presentation.sharpCorners,
+        colorTheme: presentation.colorTheme,
+        systemAccent: presentation.systemAccent,
+        windowEffect: presentation.windowEffect,
+        uiFontFamily: presentation.uiFontFamily,
         token: lease,
       });
-      if (!previewHoveringRef.current || reqId !== previewReqIdRef.current || !isImagePreviewLeaseCurrent(lease)) {
+      if (!previewHoveringRef.current || reqId !== previewReqIdRef.current || !imagePreviewLM.isCurrent(lease)) {
         ps.current.visible = false;
         ps.current.bounds = null;
         ps.current.windowCss = null;
-        if (!isImagePreviewWanted()) {
+        if (!imagePreviewLM.isWanted()) {
           invoke("hide_image_preview", { token: lease }).catch((e) =>
             logError("Failed to hide preview:", e),
           );
@@ -400,9 +391,7 @@ const ImagePreview = memo(function ImagePreview({
       ps.current.bounds = null;
       ps.current.windowCss = null;
     }
-  }, [previewPosition, previewUnboundedMode]);
-
-  const hoverPreviewDelay = useUISettings((s) => s.hoverPreviewDelay);
+  }, [previewPosition, previewUnboundedMode, sharpCorners, windowEffect]);
 
   const batchMode = useClipboardStore((s) => s.batchMode);
 
@@ -414,10 +403,10 @@ const ImagePreview = memo(function ImagePreview({
     ps.current.currentPath = imagePath;
     clearTimer();
     void (async () => {
-      const lease = await acquireImagePreviewLease();
+      const lease = await imagePreviewLM.acquire();
       // 异步分配期间用户可能已经离开或触发新的悬停，重新校验后再装定时器
       if (!previewHoveringRef.current || reqId !== previewReqIdRef.current) {
-        revokeImagePreviewLease(lease);
+        imagePreviewLM.revoke(lease);
         return;
       }
       previewLeaseRef.current = lease;
@@ -501,13 +490,17 @@ const ImagePreview = memo(function ImagePreview({
           const payload = pendingZoomPayloadRef.current;
           if (!payload) return;
           pendingZoomPayloadRef.current = null;
-          emitTo("image-preview", "image-preview-zoom", payload).catch((err) =>
+          const presentation = getPreviewPresentation();
+          emitTo("image-preview", "image-preview-zoom", {
+            ...payload,
+            ...presentation,
+          }).catch((err) =>
             logError("Failed to emit zoom:", err),
           );
         });
       }
     },
-    [previewZoomStep, previewUnboundedMode],
+    [previewZoomStep, previewUnboundedMode, sharpCorners],
   );
 
   const handleImgLoad = useCallback(
@@ -526,15 +519,24 @@ const ImagePreview = memo(function ImagePreview({
     };
   }, [hidePreview]);
 
-  // 非自适应模式时按 cardMaxLines 计算高度
+  // 基于图片元数据的 aspect-ratio，让浏览器在图片加载前就预留准确高度
   const containerStyle = useMemo(() => {
+    const hasDims = imageWidth && imageHeight && imageWidth > 0 && imageHeight > 0;
+    const aspectRatio = hasDims ? `${imageWidth}/${imageHeight}` : undefined;
+
     if (imageAutoHeight) {
-      // 自适应模式：使用用户设置的最大高度
-      return { maxHeight: `${imageMaxHeight}px` };
+      return {
+        maxHeight: `${imageMaxHeight}px`,
+        aspectRatio,
+        minHeight: hasDims ? "40px" : undefined, // 最小高度避免零高度闪烁
+      };
     }
     // 固定模式：跟随 cardMaxLines
-    return { maxHeight: `${cardMaxLines * 1.5}rem` };
-  }, [imageAutoHeight, cardMaxLines, imageMaxHeight]);
+    return {
+      maxHeight: `${cardMaxLines * 1.5}rem`,
+      aspectRatio,
+    };
+  }, [imageAutoHeight, cardMaxLines, imageMaxHeight, imageWidth, imageHeight]);
 
   const imgClass = useMemo(() => {
     return imageAutoHeight
@@ -546,30 +548,42 @@ const ImagePreview = memo(function ImagePreview({
     return imageAutoHeight ? { maxHeight: `${imageMaxHeight}px` } : {};
   }, [imageAutoHeight, imageMaxHeight]);
 
+  const [imgLoaded, setImgLoaded] = useState(false);
+
   return (
     <div
       ref={containerRef}
-      className="relative w-full rounded-sm overflow-hidden bg-muted/30 flex items-center justify-center"
+      className="relative w-full rounded-md overflow-hidden bg-muted-surface-faint flex items-center justify-center"
       style={containerStyle}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={hidePreview}
       onWheel={handleWheel}
     >
+      {!imgLoaded && (
+        <div className="absolute inset-0 img-skeleton rounded-md" />
+      )}
       <img
         src={src}
         alt={alt}
         loading="lazy"
-        className={imgClass}
+        className={cn(imgClass, "img-progressive", imgLoaded && "img-progressive-loaded")}
         style={imgStyle}
         onError={onError}
-        onLoad={handleImgLoad}
+        onLoad={(e) => {
+          handleImgLoad(e);
+          setImgLoaded(true);
+        }}
       />
-      {overlay}
+      {overlay && (
+        <div className="absolute inset-0 flex items-end justify-center pointer-events-none">
+          {overlay}
+        </div>
+      )}
     </div>
   );
 });
 
-// ============ 图片卡片 ============
+// ============ 图片卡片（带缩略图 + 底部元数据） ============
 
 interface ImageCardProps {
   image_path: string;
@@ -579,6 +593,8 @@ interface ImageCardProps {
   isDragOverlay?: boolean;
   sourceAppName?: string | null;
   sourceAppIcon?: string | null;
+  imageWidth?: number | null;
+  imageHeight?: number | null;
 }
 
 export const ImageCard = memo(function ImageCard({
@@ -589,19 +605,21 @@ export const ImageCard = memo(function ImageCard({
   isDragOverlay,
   sourceAppName,
   sourceAppIcon,
+  imageWidth,
+  imageHeight,
 }: ImageCardProps) {
+  const { t } = useTranslation();
   const [error, setError] = useState(false);
 
-  // 虚拟列表复用组件时，image_path 变化需重置错误状态
   useEffect(() => setError(false), [image_path]);
 
   return (
     <div className="flex-1 min-w-0 px-3 py-2.5">
       {error ? (
-        <div className="relative w-full h-32 rounded-sm overflow-hidden bg-muted/30 flex items-center justify-center">
+        <div className="relative w-full h-32 rounded-md overflow-hidden bg-muted-surface-faint flex items-center justify-center">
           <div className="text-center">
             <Warning16Regular className="w-6 h-6 text-muted-foreground/40 mx-auto mb-1" />
-            <p className="text-xs text-muted-foreground/60">图片加载失败</p>
+            <p className="text-xs text-muted-foreground/60">{t("cardContent.imageLoadFailed")}</p>
           </div>
         </div>
       ) : (
@@ -610,6 +628,8 @@ export const ImageCard = memo(function ImageCard({
           alt="Preview"
           onError={() => setError(true)}
           imagePath={image_path}
+          imageWidth={imageWidth}
+          imageHeight={imageHeight}
         />
       )}
       <CardFooter
@@ -644,6 +664,7 @@ const FileImagePreview = memo(function FileImagePreview({
   sourceAppIcon?: string | null;
 }) {
   const [imgError, setImgError] = useState(false);
+  const { t } = useTranslation();
   const showImageFileName = useUISettings((s) => s.showImageFileName);
   const fileName = getFileNameFromPath(filePath);
 
@@ -654,14 +675,15 @@ const FileImagePreview = memo(function FileImagePreview({
     return (
       <div className="flex-1 min-w-0 px-3 py-2.5">
         <div className="flex items-start gap-2.5">
-          <div className="shrink-0 w-10 h-10 rounded-lg flex items-center justify-center bg-blue-50 dark:bg-blue-950">
-            <Document16Regular className="w-5 h-5 text-blue-500" />
+          <div className="shrink-0 w-10 h-10 rounded-md flex items-center justify-center bg-destructive-subtle">
+            <Warning16Regular className="w-5 h-5 text-destructive" />
           </div>
           <div className="flex-1 min-w-0">
-            <p className="text-sm font-medium truncate text-foreground">
+            <p className="text-sm font-medium truncate text-destructive">
               <HighlightText text={fileName} />
+              <span className="ml-1.5 text-xs font-normal">{t("cardContent.invalid")}</span>
             </p>
-            <p className="text-xs truncate mt-0.5 text-muted-foreground">
+            <p className="text-xs truncate mt-0.5 text-destructive/70 line-through">
               <HighlightText text={filePath} />
             </p>
           </div>
@@ -688,7 +710,7 @@ const FileImagePreview = memo(function FileImagePreview({
         overlay={
           showImageFileName ? (
             <div className="absolute bottom-0 left-0 right-0 bg-linear-to-t from-black/50 to-transparent px-2 py-1">
-              <p className="text-[11px] text-white truncate">{fileName}</p>
+              <p className="text-caption text-white truncate">{fileName}</p>
             </div>
           ) : undefined
         }
@@ -730,6 +752,7 @@ export const FileContent = memo(function FileContent({
   sourceAppName,
   sourceAppIcon,
 }: FileContentProps) {
+  const { t } = useTranslation();
   const isMultiple = filePaths.length > 1;
   const isSingleImage =
     !isMultiple &&
@@ -756,18 +779,18 @@ export const FileContent = memo(function FileContent({
       <div className="flex items-start gap-2.5">
         <div
           className={cn(
-            "shrink-0 w-10 h-10 rounded-lg flex items-center justify-center",
+            "shrink-0 w-10 h-10 rounded-md flex items-center justify-center",
             filesInvalid
-              ? "bg-red-50 dark:bg-red-950"
-              : "bg-blue-50 dark:bg-blue-950",
+              ? "bg-destructive-subtle"
+              : "bg-primary-subtle",
           )}
         >
           {filesInvalid ? (
-            <Warning16Regular className="w-5 h-5 text-red-500" />
+            <Warning16Regular className="w-5 h-5 text-destructive" />
           ) : isMultiple ? (
-            <Folder16Regular className="w-5 h-5 text-blue-500" />
+            <Folder16Regular className="w-5 h-5 text-primary" />
           ) : (
-            <Document16Regular className="w-5 h-5 text-blue-500" />
+            <Document16Regular className="w-5 h-5 text-primary" />
           )}
         </div>
         <div className="flex-1 min-w-0">
@@ -776,18 +799,18 @@ export const FileContent = memo(function FileContent({
               <p
                 className={cn(
                   "text-sm font-medium",
-                  filesInvalid ? "text-red-500" : "text-foreground",
+                  filesInvalid ? "text-destructive" : "text-foreground",
                 )}
               >
-                {filePaths.length} 个文件
+                {t("cardContent.fileCount", { count: filePaths.length })}
                 {filesInvalid && (
-                  <span className="ml-1.5 text-xs font-normal">(已失效)</span>
+                  <span className="ml-1.5 text-xs font-normal">{t("cardContent.invalid")}</span>
                 )}
               </p>
               <p
                 className={cn(
                   "text-xs truncate mt-0.5",
-                  filesInvalid ? "text-red-400" : "text-muted-foreground",
+                  filesInvalid ? "text-destructive/70" : "text-muted-foreground",
                 )}
               >
                 <HighlightText
@@ -805,21 +828,21 @@ export const FileContent = memo(function FileContent({
               <p
                 className={cn(
                   "text-sm font-medium truncate",
-                  filesInvalid ? "text-red-500" : "text-foreground",
+                  filesInvalid ? "text-destructive" : "text-foreground",
                 )}
               >
                 <HighlightText
                   text={getFileNameFromPath(filePaths[0] || preview || "")}
                 />
                 {filesInvalid && (
-                  <span className="ml-1.5 text-xs font-normal">(已失效)</span>
+                  <span className="ml-1.5 text-xs font-normal">{t("cardContent.invalid")}</span>
                 )}
               </p>
               <p
                 className={cn(
                   "text-xs truncate mt-0.5",
                   filesInvalid
-                    ? "text-red-400 line-through"
+                    ? "text-destructive/70 line-through"
                     : "text-muted-foreground",
                 )}
               >

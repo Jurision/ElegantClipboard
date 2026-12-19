@@ -1,12 +1,21 @@
 // 剪贴板条目格式化与解析工具
 
-export const contentTypeConfig: Record<string, { label: string }> = {
-  text: { label: "文本" },
-  html: { label: "HTML" },
-  rtf: { label: "RTF" },
-  image: { label: "图片" },
-  files: { label: "文件" },
-};
+import { getLocale, t } from "@/i18n";
+import { getContentTypeLabel } from "@/lib/constants";
+
+export function getContentTypeConfig(type: string) {
+  return { label: getContentTypeLabel(type) };
+}
+
+/** @deprecated use getContentTypeConfig() */
+export const contentTypeConfig: Record<string, { label: string }> = new Proxy(
+  {},
+  {
+    get(_target, prop: string) {
+      return { label: getContentTypeLabel(prop) };
+    },
+  },
+);
 
 export function formatTime(dateStr: string, format: "absolute" | "relative" = "absolute"): string {
   const date = new Date(dateStr);
@@ -19,11 +28,11 @@ export function formatTime(dateStr: string, format: "absolute" | "relative" = "a
   const minutes = date.getMinutes().toString().padStart(2, "0");
   const time = `${hours}:${minutes}`;
 
-  if (isToday) return `今天 ${time}`;
+  if (isToday) return t("format.timeToday", { time });
 
   const yesterday = new Date(now);
   yesterday.setDate(yesterday.getDate() - 1);
-  if (date.toDateString() === yesterday.toDateString()) return `昨天 ${time}`;
+  if (date.toDateString() === yesterday.toDateString()) return t("format.timeYesterday", { time });
 
   const month = (date.getMonth() + 1).toString().padStart(2, "0");
   const day = date.getDate().toString().padStart(2, "0");
@@ -34,23 +43,33 @@ function formatRelativeTime(date: Date): string {
   const now = Date.now();
   const diffMs = now - date.getTime();
   const diffSec = Math.floor(diffMs / 1000);
-  if (diffSec < 60) return "刚刚";
+  if (diffSec < 60) return t("format.relativeJustNow");
   const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin} 分钟前`;
+  if (diffMin < 60) return t("format.relativeMinutesAgo", { count: diffMin });
   const diffHour = Math.floor(diffMin / 60);
-  if (diffHour < 24) return `${diffHour} 小时前`;
+  if (diffHour < 24) return t("format.relativeHoursAgo", { count: diffHour });
   const diffDay = Math.floor(diffHour / 24);
-  if (diffDay < 30) return `${diffDay} 天前`;
+  if (diffDay < 30) return t("format.relativeDaysAgo", { count: diffDay });
   const diffMonth = Math.floor(diffDay / 30);
-  if (diffMonth < 12) return `${diffMonth} 个月前`;
-  return `${Math.floor(diffMonth / 12)} 年前`;
+  if (diffMonth < 12) return t("format.relativeMonthsAgo", { count: diffMonth });
+  return t("format.relativeYearsAgo", { count: Math.floor(diffMonth / 12) });
 }
 
+// Cache only locale rules, never clipboard content. Number.toLocaleString would
+// construct the same formatter for every visible card in a long list.
+let charFormatter: { locale: string; format: Intl.NumberFormat } | undefined;
+
 export function formatCharCount(count: number | null): string {
-  if (!count) return "0 字符";
-  return count >= 10000
-    ? `${(count / 10000).toFixed(1)}万 字符`
-    : `${count.toLocaleString()} 字符`;
+  if (!count) return t("format.charCountZero");
+  const locale = getLocale();
+  const localeTag = locale === "en" ? "en-US" : locale;
+  if (count >= 10000) {
+    return t("format.charCountTenThousands", { count: (count / 10000).toFixed(1) });
+  }
+  if (charFormatter?.locale !== localeTag) {
+    charFormatter = { locale: localeTag, format: new Intl.NumberFormat(localeTag) };
+  }
+  return t("format.charCount", { count: charFormatter.format.format(count) });
 }
 
 export function formatSize(bytes: number): string {

@@ -1,7 +1,7 @@
 use super::{ContentType, Database};
 use crate::clipboard::semantic_hash_from_text;
 use parking_lot::Mutex;
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, Row, Transaction, params};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::debug;
@@ -15,6 +15,8 @@ pub struct ClipboardItem {
     pub rtf_content: Option<String>,
     pub image_path: Option<String>,
     pub file_paths: Option<String>,
+    /// 文件剪贴板 fidelity payload（CF_HDROP + 伴生格式 + staging）
+    pub file_payload: Option<String>,
     pub content_hash: String,
     pub semantic_hash: String,
     pub preview: Option<String>,
@@ -32,6 +34,8 @@ pub struct ClipboardItem {
     pub char_count: Option<i64>,
     pub source_app_name: Option<String>,
     pub source_app_icon: Option<String>,
+    /// 所属分组（NULL = 默认分组，Some(id) = 自定义分组）
+    pub group_id: Option<i64>,
     /// 文件是否有效（查询时计算，不存储）
     #[serde(default, skip_deserializing)]
     pub files_valid: Option<bool>,
@@ -45,6 +49,7 @@ pub struct NewClipboardItem {
     pub rtf_content: Option<String>,
     pub image_path: Option<String>,
     pub file_paths: Option<Vec<String>>,
+    pub file_payload: Option<String>,
     pub content_hash: String,
     pub semantic_hash: String,
     pub preview: Option<String>,
@@ -67,6 +72,7 @@ impl Default for NewClipboardItem {
             rtf_content: None,
             image_path: None,
             file_paths: None,
+            file_payload: None,
             content_hash: String::new(),
             semantic_hash: String::new(),
             preview: None,
@@ -197,7 +203,10 @@ impl ConditionBuilder {
 
     /// Get parameter references for query execution.
     fn param_refs(&self) -> Vec<&dyn rusqlite::ToSql> {
-        self.params.iter().map(|p| p.as_ref()).collect()
+        self.params
+            .iter()
+            .map(std::convert::AsRef::as_ref)
+            .collect()
     }
 
     /// SELECT single-column string results with optional trailing SQL.
@@ -216,7 +225,7 @@ impl ConditionBuilder {
         let mut stmt = conn.prepare(&sql)?;
         let results = stmt
             .query_map(refs.as_slice(), |row| row.get::<_, String>(0))?
-            .filter_map(|r| r.ok())
+            .filter_map(std::result::Result::ok)
             .collect();
         Ok(results)
     }
@@ -252,7 +261,8 @@ impl ClipboardRepository {
 
         let file_paths_json = item
             .file_paths
-            .map(|paths| serde_json::to_string(&paths).unwrap_or_default());
+            .as_ref()
+            .map(|paths| serde_json::to_string(paths).unwrap_or_default());
 
         let max_sort_order: i64 = conn
             .query_row(
@@ -264,11 +274,11 @@ impl ClipboardRepository {
         let new_sort_order = max_sort_order + 1;
 
         conn.execute(
-            "INSERT INTO clipboard_items 
-             (content_type, text_content, html_content, rtf_content, image_path, file_paths, 
-              content_hash, semantic_hash, preview, byte_size, image_width, image_height, sort_order, 
+            "INSERT INTO clipboard_items
+             (content_type, text_content, html_content, rtf_content, image_path, file_paths, file_payload,
+              content_hash, semantic_hash, preview, byte_size, image_width, image_height, sort_order,
               char_count, source_app_name, source_app_icon, group_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 item.content_type.as_str(),
                 item.text_content,
@@ -276,6 +286,7 @@ impl ClipboardRepository {
                 item.rtf_content,
                 item.image_path,
                 file_paths_json,
+                item.file_payload,
                 item.content_hash,
                 item.semantic_hash,
                 item.preview,
@@ -325,16 +336,14 @@ impl ClipboardRepository {
         let count: i64 = match group_id {
             Some(gid) => conn.query_row(
                 &format!(
-                    "SELECT COUNT(*) FROM clipboard_items WHERE {} = ?1 AND group_id = ?2",
-                    column
+                    "SELECT COUNT(*) FROM clipboard_items WHERE {column} = ?1 AND group_id = ?2"
                 ),
                 params![hash, gid],
                 |row| row.get(0),
             )?,
             None => conn.query_row(
                 &format!(
-                    "SELECT COUNT(*) FROM clipboard_items WHERE {} = ?1 AND group_id IS NULL",
-                    column
+                    "SELECT COUNT(*) FROM clipboard_items WHERE {column} = ?1 AND group_id IS NULL"
                 ),
                 params![hash],
                 |row| row.get(0),
@@ -366,6 +375,8 @@ impl ClipboardRepository {
         hash: &str,
         group_id: Option<i64>,
     ) -> Result<Option<i64>, rusqlite::Error> {
+        // 注意：write_conn 是单连接 + Mutex，SELECT MAX 和 UPDATE 在同一锁作用域内，
+        // 已经是串行安全的，无需额外事务保护。
         let conn = self.write_conn.lock();
 
         let max_sort_order: i64 = conn
@@ -381,10 +392,9 @@ impl ClipboardRepository {
         let column = column.as_sql();
         let select_sql = format!(
             "SELECT id FROM clipboard_items \
-             WHERE {} = ? AND {} \
+             WHERE {column} = ? AND {group_cond} \
              ORDER BY sort_order DESC, created_at DESC, id DESC \
-             LIMIT 1",
-            column, group_cond
+             LIMIT 1"
         );
 
         let target_id: Result<i64, _> = if let Some(gid) = group_param {
@@ -400,7 +410,6 @@ impl ClipboardRepository {
                      SET access_count = access_count + 1, \
                          last_accessed_at = datetime('now', 'localtime'), \
                          updated_at = datetime('now', 'localtime'), \
-                         created_at = datetime('now', 'localtime'), \
                          sort_order = ?1 \
                      WHERE id = ?2",
                     params![new_sort, id],
@@ -437,10 +446,9 @@ impl ClipboardRepository {
         let (group_cond, group_param) = Self::group_condition(group_id);
         let sql = format!(
             "SELECT * FROM clipboard_items \
-             WHERE {} \
+             WHERE {group_cond} \
              ORDER BY is_pinned DESC, sort_order DESC, created_at DESC \
-             LIMIT 1 OFFSET ?",
-            group_cond
+             LIMIT 1 OFFSET ?"
         );
         let result: Result<ClipboardItem, _> = if let Some(gid) = group_param {
             conn.query_row(&sql, params![gid, index as i64], Self::row_to_item)
@@ -465,10 +473,9 @@ impl ClipboardRepository {
         let (group_cond, group_param) = Self::group_condition(group_id);
         let sql = format!(
             "SELECT * FROM clipboard_items \
-             WHERE {} AND is_favorite = 1 \
+             WHERE {group_cond} AND is_favorite = 1 \
              ORDER BY is_pinned DESC, favorite_order DESC, sort_order DESC, created_at DESC \
-             LIMIT 1 OFFSET ?",
-            group_cond
+             LIMIT 1 OFFSET ?"
         );
         let result: Result<ClipboardItem, _> = if let Some(gid) = group_param {
             conn.query_row(&sql, params![gid, index as i64], Self::row_to_item)
@@ -485,15 +492,15 @@ impl ClipboardRepository {
 
     /// 列表查询列（排除大文本字段以减少 IPC 传输）
     const LIST_COLUMNS: &'static str = "id, content_type, NULL AS text_content, NULL AS html_content, NULL AS rtf_content, \
-         image_path, file_paths, content_hash, semantic_hash, preview, byte_size, image_width, image_height, \
+         image_path, file_paths, NULL AS file_payload, content_hash, semantic_hash, preview, byte_size, image_width, image_height, \
          is_pinned, is_favorite, favorite_order, sort_order, created_at, updated_at, access_count, last_accessed_at, char_count, \
-         source_app_name, source_app_icon";
+         source_app_name, source_app_icon, group_id";
 
     /// 搜索查询列（含 text_content 用于关键词上下文预览）
     const SEARCH_COLUMNS: &'static str = "id, content_type, text_content, NULL AS html_content, NULL AS rtf_content, \
-         image_path, file_paths, content_hash, semantic_hash, preview, byte_size, image_width, image_height, \
+         image_path, file_paths, NULL AS file_payload, content_hash, semantic_hash, preview, byte_size, image_width, image_height, \
          is_pinned, is_favorite, favorite_order, sort_order, created_at, updated_at, access_count, last_accessed_at, char_count, \
-         source_app_name, source_app_icon";
+         source_app_name, source_app_icon, group_id";
 
     /// 构建通用的 WHERE 条件（content_type / pinned_only / favorite_only / search）
     fn build_filter_conditions(
@@ -564,7 +571,7 @@ impl ClipboardRepository {
         };
         let types: Vec<&str> = raw
             .split(',')
-            .map(|s| s.trim())
+            .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
         if types.is_empty() {
@@ -593,18 +600,14 @@ impl ClipboardRepository {
     pub fn list(&self, options: QueryOptions) -> Result<Vec<ClipboardItem>, rusqlite::Error> {
         let conn = self.read_conn.lock();
 
-        let is_searching = options
-            .search
-            .as_ref()
-            .map(|s| !s.is_empty())
-            .unwrap_or(false);
+        let is_searching = options.search.as_ref().is_some_and(|s| !s.is_empty());
         let columns = if is_searching {
             Self::SEARCH_COLUMNS
         } else {
             Self::LIST_COLUMNS
         };
 
-        let mut sql = format!("SELECT {} FROM clipboard_items", columns);
+        let mut sql = format!("SELECT {columns} FROM clipboard_items");
         let (conditions, mut params_vec) = Self::build_filter_conditions(&options);
         Self::append_where(&mut sql, &conditions);
 
@@ -624,11 +627,11 @@ impl ClipboardRepository {
         }
 
         let params_refs: Vec<&dyn rusqlite::ToSql> =
-            params_vec.iter().map(|p| p.as_ref()).collect();
+            params_vec.iter().map(std::convert::AsRef::as_ref).collect();
         let mut stmt = conn.prepare(&sql)?;
         let items = stmt
             .query_map(params_refs.as_slice(), Self::row_to_item)?
-            .filter_map(|r| r.ok())
+            .filter_map(std::result::Result::ok)
             .collect();
 
         Ok(items)
@@ -642,7 +645,7 @@ impl ClipboardRepository {
         Self::append_where(&mut sql, &conditions);
 
         let params_refs: Vec<&dyn rusqlite::ToSql> =
-            params_vec.iter().map(|p| p.as_ref()).collect();
+            params_vec.iter().map(std::convert::AsRef::as_ref).collect();
         let count: i64 = conn.query_row(&sql, params_refs.as_slice(), |row| row.get(0))?;
         Ok(count)
     }
@@ -707,33 +710,47 @@ impl ClipboardRepository {
         Ok(())
     }
 
-    /// 批量删除指定 ID 的条目，返回被删除条目的图片路径（用于文件清理）
-    pub fn batch_delete(&self, ids: &[i64]) -> Result<(i64, Vec<String>), rusqlite::Error> {
+    /// 批量删除指定 ID 的条目，返回 (删除数, 图片路径, file_payload JSON)
+    pub fn batch_delete(
+        &self,
+        ids: &[i64],
+    ) -> Result<(i64, Vec<String>, Vec<String>), rusqlite::Error> {
         if ids.is_empty() {
-            return Ok((0, vec![]));
+            return Ok((0, vec![], vec![]));
         }
         let conn = self.write_conn.lock();
         let placeholders: Vec<String> = ids.iter().map(|_| "?".to_string()).collect();
         let in_clause = placeholders.join(",");
 
         let sql = format!(
-            "SELECT image_path FROM clipboard_items WHERE id IN ({}) AND image_path IS NOT NULL",
-            in_clause
+            "SELECT image_path, file_payload FROM clipboard_items WHERE id IN ({in_clause})"
         );
         let mut stmt = conn.prepare(&sql)?;
         let params_ref: Vec<&dyn rusqlite::ToSql> =
             ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
-        let paths: Vec<String> = stmt
-            .query_map(params_ref.as_slice(), |row| row.get(0))?
-            .filter_map(|r| r.ok())
-            .collect();
+        let mut image_paths = Vec::new();
+        let mut file_payloads = Vec::new();
+        for row in stmt.query_map(params_ref.as_slice(), |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+            ))
+        })? {
+            let (image_path, file_payload) = row?;
+            if let Some(path) = image_path {
+                image_paths.push(path);
+            }
+            if let Some(payload) = file_payload {
+                file_payloads.push(payload);
+            }
+        }
 
-        let del_sql = format!("DELETE FROM clipboard_items WHERE id IN ({})", in_clause);
+        let del_sql = format!("DELETE FROM clipboard_items WHERE id IN ({in_clause})");
         let params_ref2: Vec<&dyn rusqlite::ToSql> =
             ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
         let deleted = conn.execute(&del_sql, params_ref2.as_slice())? as i64;
         debug!("Batch deleted {} clipboard items", deleted);
-        Ok((deleted, paths))
+        Ok((deleted, image_paths, file_payloads))
     }
 
     /// 获取可清除条目的图片路径（按分组/类型过滤）
@@ -749,6 +766,21 @@ impl ClipboardRepository {
             .content_type(content_type)
             .condition("image_path IS NOT NULL")
             .select_strings(&conn, "SELECT image_path FROM clipboard_items", "")
+    }
+
+    /// 获取可清除条目的 file_payload（按分组/类型过滤）
+    pub fn get_clearable_file_payloads(
+        &self,
+        group_id: Option<i64>,
+        content_type: Option<&str>,
+    ) -> Result<Vec<String>, rusqlite::Error> {
+        let conn = self.read_conn.lock();
+        ConditionBuilder::new()
+            .clearable()
+            .group(group_id)
+            .content_type(content_type)
+            .condition("file_payload IS NOT NULL")
+            .select_strings(&conn, "SELECT file_payload FROM clipboard_items", "")
     }
 
     /// 清空历史（保留置顶和收藏），按分组/类型过滤
@@ -772,9 +804,21 @@ impl ClipboardRepository {
             conn.prepare("SELECT image_path FROM clipboard_items WHERE image_path IS NOT NULL")?;
         let paths = stmt
             .query_map([], |row| row.get::<_, String>(0))?
-            .filter_map(|r| r.ok())
+            .filter_map(std::result::Result::ok)
             .collect();
         Ok(paths)
+    }
+
+    /// 获取所有条目的 file_payload（含置顶和收藏）
+    pub fn get_all_file_payloads(&self) -> Result<Vec<String>, rusqlite::Error> {
+        let conn = self.read_conn.lock();
+        let mut stmt = conn
+            .prepare("SELECT file_payload FROM clipboard_items WHERE file_payload IS NOT NULL")?;
+        let payloads = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .filter_map(std::result::Result::ok)
+            .collect();
+        Ok(payloads)
     }
 
     /// Get all image paths within a specific group (including pinned and favorites).
@@ -786,9 +830,25 @@ impl ClipboardRepository {
         )?;
         let paths = stmt
             .query_map(params![group_id], |row| row.get::<_, String>(0))?
-            .filter_map(|r| r.ok())
+            .filter_map(std::result::Result::ok)
             .collect();
         Ok(paths)
+    }
+
+    pub fn get_file_payloads_by_group(
+        &self,
+        group_id: i64,
+    ) -> Result<Vec<String>, rusqlite::Error> {
+        let conn = self.read_conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT file_payload FROM clipboard_items \
+             WHERE file_payload IS NOT NULL AND group_id = ?1",
+        )?;
+        let payloads = stmt
+            .query_map(params![group_id], |row| row.get::<_, String>(0))?
+            .filter_map(std::result::Result::ok)
+            .collect();
+        Ok(payloads)
     }
 
     /// 清空所有历史（包括置顶和收藏）
@@ -798,43 +858,113 @@ impl ClipboardRepository {
         Ok(deleted as i64)
     }
 
-    /// 删除 N 天前的非置顶/非收藏条目（按分组），返回 (删除数, 关联图片路径)
-    pub fn delete_older_than(
+    /// 按内容类型删除 N 天前的非置顶/非收藏条目（按分组），返回 (删除数, 图片路径, file_payload)
+    pub fn delete_older_than_by_type(
         &self,
         days: i64,
         group_id: Option<i64>,
-    ) -> Result<(i64, Vec<String>), rusqlite::Error> {
+        content_type: Option<&str>,
+    ) -> Result<(i64, Vec<String>, Vec<String>), rusqlite::Error> {
         let conn = self.write_conn.lock();
         let age_cond = "created_at < datetime('now', 'localtime', '-' || ? || ' days')";
 
         let image_paths = ConditionBuilder::new()
             .clearable()
             .group(group_id)
+            .content_type(content_type)
             .condition("image_path IS NOT NULL")
             .condition_with_param(age_cond, days)
             .select_strings(&conn, "SELECT image_path FROM clipboard_items", "")?;
 
+        let file_payloads = ConditionBuilder::new()
+            .clearable()
+            .group(group_id)
+            .content_type(content_type)
+            .condition("file_payload IS NOT NULL")
+            .condition_with_param(age_cond, days)
+            .select_strings(&conn, "SELECT file_payload FROM clipboard_items", "")?;
+
         let deleted = ConditionBuilder::new()
             .clearable()
             .group(group_id)
+            .content_type(content_type)
             .condition_with_param(age_cond, days)
             .delete_items(&conn)?;
 
         debug!(
-            "Auto-cleanup: deleted {} items older than {} days (group: {:?})",
-            deleted, days, group_id
+            "Auto-cleanup: deleted {} items older than {} days (group: {:?}, type: {:?})",
+            deleted, days, group_id, content_type
         );
-        Ok((deleted, image_paths))
+        Ok((deleted, image_paths, file_payloads))
     }
 
-    /// 执行最大数量限制（按分组），返回 (删除数, 图片路径)
+    /// 跨全部分组删除 N 天前的非置顶/非收藏条目（启动后台巡检使用）
+    pub fn delete_expired_all_groups(
+        &self,
+        days: i64,
+        content_type: Option<&str>,
+    ) -> Result<(i64, Vec<String>, Vec<String>), rusqlite::Error> {
+        let conn = self.write_conn.lock();
+        let age_cond = "created_at < datetime('now', 'localtime', '-' || ? || ' days')";
+
+        let image_paths = ConditionBuilder::new()
+            .clearable()
+            .content_type(content_type)
+            .condition("image_path IS NOT NULL")
+            .condition_with_param(age_cond, days)
+            .select_strings(&conn, "SELECT image_path FROM clipboard_items", "")?;
+
+        let file_payloads = ConditionBuilder::new()
+            .clearable()
+            .content_type(content_type)
+            .condition("file_payload IS NOT NULL")
+            .condition_with_param(age_cond, days)
+            .select_strings(&conn, "SELECT file_payload FROM clipboard_items", "")?;
+
+        let deleted = ConditionBuilder::new()
+            .clearable()
+            .content_type(content_type)
+            .condition_with_param(age_cond, days)
+            .delete_items(&conn)?;
+
+        Ok((deleted, image_paths, file_payloads))
+    }
+
+    /// 跨全部分组清理非置顶/非收藏的媒体与文件条目（保留全部文本/HTML/RTF/链接）
+    pub fn clear_clearable_media_all_groups(
+        &self,
+    ) -> Result<(i64, Vec<String>, Vec<String>), rusqlite::Error> {
+        let conn = self.write_conn.lock();
+        let media_types = Some("image,files");
+
+        let image_paths = ConditionBuilder::new()
+            .clearable()
+            .content_type(media_types)
+            .condition("image_path IS NOT NULL")
+            .select_strings(&conn, "SELECT image_path FROM clipboard_items", "")?;
+
+        let file_payloads = ConditionBuilder::new()
+            .clearable()
+            .content_type(media_types)
+            .condition("file_payload IS NOT NULL")
+            .select_strings(&conn, "SELECT file_payload FROM clipboard_items", "")?;
+
+        let deleted = ConditionBuilder::new()
+            .clearable()
+            .content_type(media_types)
+            .delete_items(&conn)?;
+
+        Ok((deleted, image_paths, file_payloads))
+    }
+
+    /// 执行最大数量限制（按分组），返回 (删除数, 图片路径, file_payload)
     pub fn enforce_max_count(
         &self,
         max_count: i64,
         group_id: Option<i64>,
-    ) -> Result<(i64, Vec<String>), rusqlite::Error> {
+    ) -> Result<(i64, Vec<String>, Vec<String>), rusqlite::Error> {
         if max_count <= 0 {
-            return Ok((0, vec![]));
+            return Ok((0, vec![], vec![]));
         }
 
         let conn = self.write_conn.lock();
@@ -844,7 +974,7 @@ impl ClipboardRepository {
             .count_items(&conn)?;
 
         if current_count <= max_count {
-            return Ok((0, vec![]));
+            return Ok((0, vec![], vec![]));
         }
         let to_delete = current_count - max_count;
 
@@ -856,6 +986,17 @@ impl ClipboardRepository {
             .select_strings(
                 &conn,
                 "SELECT image_path FROM clipboard_items",
+                "ORDER BY created_at ASC LIMIT ?",
+            )?;
+
+        let file_payloads = ConditionBuilder::new()
+            .clearable()
+            .group(group_id)
+            .condition("file_payload IS NOT NULL")
+            .param(to_delete)
+            .select_strings(
+                &conn,
+                "SELECT file_payload FROM clipboard_items",
                 "ORDER BY created_at ASC LIMIT ?",
             )?;
 
@@ -876,7 +1017,32 @@ impl ClipboardRepository {
             "Enforced max count: deleted {} oldest items (group: {:?})",
             deleted, group_id
         );
-        Ok((deleted, image_paths))
+        Ok((deleted, image_paths, file_payloads))
+    }
+
+    /// 去重置顶时刷新 HTML/RTF 字段（Word 等同内容重拷会更新 base64 RTF）
+    pub fn refresh_rich_fields(
+        &self,
+        id: i64,
+        item: &NewClipboardItem,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.write_conn.lock();
+        conn.execute(
+            "UPDATE clipboard_items SET text_content = ?1, html_content = ?2, rtf_content = ?3, \
+             byte_size = ?4, preview = ?5, char_count = ?6, \
+             updated_at = datetime('now', 'localtime') WHERE id = ?7",
+            params![
+                item.text_content,
+                item.html_content,
+                item.rtf_content,
+                item.byte_size,
+                item.preview,
+                item.char_count,
+                id,
+            ],
+        )?;
+        debug!("Refreshed rich fields for item {}", id);
+        Ok(())
     }
 
     /// 更新文本内容（编辑功能）
@@ -892,11 +1058,11 @@ impl ClipboardRepository {
         let semantic_hash =
             semantic_hash_from_text(new_text).unwrap_or_else(|| content_hash.clone());
 
-        // 降级为 text 类型，清除 html/rtf 内容
+        // 降级为 text 类型，清除 html/rtf/文件字段
         conn.execute(
             "UPDATE clipboard_items SET text_content = ?1, preview = ?2, content_hash = ?3, semantic_hash = ?4, \
              byte_size = ?5, char_count = ?6, content_type = 'text', \
-             html_content = NULL, rtf_content = NULL WHERE id = ?7",
+             html_content = NULL, rtf_content = NULL, image_path = NULL, file_paths = NULL, file_payload = NULL WHERE id = ?7",
             params![new_text, preview, content_hash, semantic_hash, byte_size, char_count, id],
         )?;
         debug!("Updated text content for item {}", id);
@@ -1021,6 +1187,7 @@ impl ClipboardRepository {
             rtf_content: row.get("rtf_content")?,
             image_path: row.get("image_path")?,
             file_paths: row.get("file_paths")?,
+            file_payload: row.get("file_payload")?,
             content_hash: row.get("content_hash")?,
             semantic_hash: row.get("semantic_hash")?,
             preview: row.get("preview")?,
@@ -1038,8 +1205,125 @@ impl ClipboardRepository {
             char_count: row.get("char_count")?,
             source_app_name: row.get("source_app_name")?,
             source_app_icon: row.get("source_app_icon")?,
+            group_id: row.get("group_id")?,
             files_valid: None, // 查询时计算
         })
+    }
+
+    /// 查询符合同步条件的条目（按类型过滤 + 大小限制）
+    pub fn query_items_for_sync(
+        &self,
+        type_filter_sql: &str,
+        max_byte_size: i64,
+    ) -> Result<Vec<ClipboardItem>, rusqlite::Error> {
+        let conn = self.read_conn.lock();
+        let sql = format!(
+            "SELECT * FROM clipboard_items WHERE content_type IN ({type_filter_sql}) AND byte_size <= ?1 ORDER BY created_at DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let items = stmt
+            .query_map(params![max_byte_size], Self::row_to_item)?
+            .filter_map(std::result::Result::ok)
+            .collect();
+        Ok(items)
+    }
+
+    /// 导入同步条目（基于 content_hash 去重，已存在则跳过）
+    pub fn import_sync_items(&self, items: &[ClipboardItem]) -> Result<usize, rusqlite::Error> {
+        let mut conn = self.write_conn.lock();
+        let mut count = 0usize;
+
+        let tx = conn.transaction()?;
+        {
+            let mut exists_stmt =
+                tx.prepare_cached("SELECT 1 FROM clipboard_items WHERE content_hash = ?1 LIMIT 1")?;
+            let mut insert_stmt = tx.prepare_cached(
+                "INSERT INTO clipboard_items
+                 (content_type, text_content, html_content, rtf_content, image_path, file_paths, file_payload,
+                  content_hash, semantic_hash, preview, byte_size, image_width, image_height,
+                  is_pinned, is_favorite, sort_order, created_at, updated_at,
+                  access_count, last_accessed_at, char_count, source_app_name, source_app_icon, group_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)"
+            )?;
+            for item in items {
+                let exists = exists_stmt.exists(params![item.content_hash])?;
+                if exists {
+                    continue;
+                }
+                insert_stmt.execute(params![
+                    item.content_type,
+                    item.text_content,
+                    item.html_content,
+                    item.rtf_content,
+                    item.image_path,
+                    item.file_paths,
+                    item.file_payload,
+                    item.content_hash,
+                    item.semantic_hash,
+                    item.preview,
+                    item.byte_size,
+                    item.image_width,
+                    item.image_height,
+                    item.is_pinned,
+                    item.is_favorite,
+                    item.sort_order,
+                    item.created_at,
+                    item.updated_at,
+                    item.access_count,
+                    item.last_accessed_at,
+                    item.char_count,
+                    item.source_app_name,
+                    item.source_app_icon,
+                    item.group_id,
+                ])?;
+                count += 1;
+            }
+
+            if count > 0 {
+                Self::rebuild_sort_order_by_created_at(&tx)?;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    fn rebuild_sort_order_by_created_at(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
+        // 按 group_id 分组，组内按 created_at 排序
+        let rows: Vec<(i64, Option<i64>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, group_id FROM clipboard_items \
+                 ORDER BY \
+                   CASE \
+                     WHEN group_id IS NULL THEN 0 \
+                     ELSE 1 \
+                   END, \
+                   COALESCE(group_id, 0), \
+                   CASE \
+                     WHEN created_at IS NULL OR trim(created_at) = '' OR datetime(created_at) IS NULL THEN 0 \
+                     ELSE 1 \
+                   END ASC, \
+                   datetime(created_at) ASC, \
+                   id ASC",
+            )?;
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+
+        // 按 group_id 分配 sort_order
+        let mut update_stmt =
+            tx.prepare_cached("UPDATE clipboard_items SET sort_order = ?1 WHERE id = ?2")?;
+        let mut last_group: Option<i64> = None;
+        let mut sort_counter: i64 = 0;
+        for (id, group_id) in rows {
+            if last_group != group_id {
+                sort_counter = 1;
+                last_group = group_id;
+            } else {
+                sort_counter += 1;
+            }
+            update_stmt.execute(params![sort_counter, id])?;
+        }
+        Ok(())
     }
 }
 
@@ -1072,6 +1356,45 @@ impl SettingsRepository {
         }
     }
 
+    /// 批量读取多个设置项，单次查询
+    pub fn get_batch(&self, keys: &[&str]) -> std::collections::HashMap<String, Option<String>> {
+        let conn = self.read_conn.lock();
+        let mut result = std::collections::HashMap::new();
+        let placeholders: Vec<String> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("?{}", i + 1))
+            .collect();
+        let sql = format!(
+            "SELECT key, value FROM settings WHERE key IN ({})",
+            placeholders.join(", ")
+        );
+        let params: Vec<&dyn rusqlite::types::ToSql> = keys
+            .iter()
+            .map(|k| k as &dyn rusqlite::types::ToSql)
+            .collect();
+
+        if let Ok(mut stmt) = conn.prepare(&sql) {
+            let rows = stmt.query_map(params.as_slice(), |row| {
+                let key: String = row.get(0)?;
+                let value: Option<String> = row.get(1)?;
+                Ok((key, value))
+            });
+
+            if let Ok(rows) = rows {
+                for row in rows.flatten() {
+                    result.insert(row.0, row.1);
+                }
+            }
+        }
+
+        // 确保所有请求的 key 都有条目
+        for key in keys {
+            result.entry(key.to_string()).or_insert(None);
+        }
+        result
+    }
+
     /// 读取字符串设置，缺失或出错时返回 default。
     pub fn get_or(&self, key: &str, default: &str) -> String {
         self.get(key)
@@ -1085,8 +1408,7 @@ impl SettingsRepository {
         self.get(key)
             .ok()
             .flatten()
-            .map(|v| v == "true")
-            .unwrap_or(default)
+            .map_or(default, |v| v == "true")
     }
 
     /// 读取并解析为指定类型，缺失/出错/解析失败时返回 None。
@@ -1110,9 +1432,35 @@ impl SettingsRepository {
             .query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?
-            .filter_map(|r| r.ok())
+            .filter_map(std::result::Result::ok)
             .collect();
         Ok(settings)
+    }
+
+    /// 批量获取指定 key 的设置值，缺失的 key 不包含在结果中
+    pub fn get_multiple(
+        &self,
+        keys: &[&str],
+    ) -> Result<std::collections::HashMap<String, String>, rusqlite::Error> {
+        if keys.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let conn = self.read_conn.lock();
+        let placeholders = keys
+            .iter()
+            .enumerate()
+            .map(|(i, _)| format!("?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("SELECT key, value FROM settings WHERE key IN ({placeholders})");
+        let mut stmt = conn.prepare(&sql)?;
+        let map = stmt
+            .query_map(rusqlite::params_from_iter(keys.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .filter_map(std::result::Result::ok)
+            .collect();
+        Ok(map)
     }
 
     /// 清空所有设置
@@ -1159,7 +1507,7 @@ impl GroupRepository {
                     item_count: row.get(5)?,
                 })
             })?
-            .filter_map(|r| r.ok())
+            .filter_map(std::result::Result::ok)
             .collect();
         Ok(groups)
     }
@@ -1246,5 +1594,621 @@ impl GroupRepository {
         )?;
         debug!("Moved item {} to group {:?}", item_id, group_id);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::Database;
+
+    fn temp_db() -> Database {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("ec_repo_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = dir.join(format!(
+            "test_{}_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            n
+        ));
+        Database::new(path).unwrap()
+    }
+
+    fn make_text_item(text: &str) -> NewClipboardItem {
+        let hash = blake3::hash(format!("text:{text}").as_bytes())
+            .to_hex()
+            .to_string();
+        NewClipboardItem {
+            content_type: ContentType::Text,
+            text_content: Some(text.to_string()),
+            preview: Some(text.chars().take(200).collect()),
+            content_hash: hash.clone(),
+            semantic_hash: hash,
+            byte_size: text.len() as i64,
+            char_count: Some(text.chars().count() as i64),
+            ..Default::default()
+        }
+    }
+
+    // ==================== ClipboardRepository ====================
+
+    #[test]
+    fn insert_and_get_by_id() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        let id = repo.insert(make_text_item("hello")).unwrap();
+        let item = repo.get_by_id(id).unwrap().unwrap();
+        assert_eq!(item.text_content.as_deref(), Some("hello"));
+        assert_eq!(item.content_type, "text");
+    }
+
+    #[test]
+    fn get_nonexistent_returns_none() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        assert!(repo.get_by_id(999).unwrap().is_none());
+    }
+
+    #[test]
+    fn insert_increments_sort_order() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        let id1 = repo.insert(make_text_item("first")).unwrap();
+        let id2 = repo.insert(make_text_item("second")).unwrap();
+        let item1 = repo.get_by_id(id1).unwrap().unwrap();
+        let item2 = repo.get_by_id(id2).unwrap().unwrap();
+        assert!(item2.sort_order > item1.sort_order);
+    }
+
+    #[test]
+    fn exists_by_hash() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        let item = make_text_item("test_exists");
+        let hash = item.content_hash.clone();
+        repo.insert(item).unwrap();
+        assert!(repo.exists_by_hash(&hash, None).unwrap());
+        assert!(!repo.exists_by_hash("nonexistent", None).unwrap());
+    }
+
+    #[test]
+    fn exists_by_hash_respects_group() {
+        let db = temp_db();
+        let group_repo = GroupRepository::new(&db);
+        let group = group_repo.create("test_group", None).unwrap();
+
+        let repo = ClipboardRepository::new(&db);
+        let mut item = make_text_item("grouped");
+        item.group_id = Some(group.id);
+        let hash = item.content_hash.clone();
+        repo.insert(item).unwrap();
+
+        assert!(!repo.exists_by_hash(&hash, None).unwrap());
+        assert!(repo.exists_by_hash(&hash, Some(group.id)).unwrap());
+    }
+
+    #[test]
+    fn touch_by_hash_updates_sort_order() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        let item = make_text_item("touchable");
+        let hash = item.content_hash.clone();
+        let id = repo.insert(item).unwrap();
+        let original = repo.get_by_id(id).unwrap().unwrap();
+
+        repo.insert(make_text_item("spacer")).unwrap();
+        let touched_id = repo.touch_by_hash(&hash, None).unwrap();
+        assert_eq!(touched_id, Some(id));
+
+        let updated = repo.get_by_id(id).unwrap().unwrap();
+        assert!(updated.sort_order > original.sort_order);
+        assert!(updated.access_count > original.access_count);
+    }
+
+    #[test]
+    fn touch_nonexistent_returns_none() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        assert!(repo.touch_by_hash("no_such_hash", None).unwrap().is_none());
+    }
+
+    #[test]
+    fn delete_item() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        let id = repo.insert(make_text_item("to_delete")).unwrap();
+        assert!(repo.get_by_id(id).unwrap().is_some());
+        repo.delete(id).unwrap();
+        assert!(repo.get_by_id(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn batch_delete() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        let id1 = repo.insert(make_text_item("batch1")).unwrap();
+        let id2 = repo.insert(make_text_item("batch2")).unwrap();
+        let id3 = repo.insert(make_text_item("batch3")).unwrap();
+
+        let (deleted, _paths, _payloads) = repo.batch_delete(&[id1, id3]).unwrap();
+        assert_eq!(deleted, 2);
+        assert!(repo.get_by_id(id1).unwrap().is_none());
+        assert!(repo.get_by_id(id2).unwrap().is_some());
+        assert!(repo.get_by_id(id3).unwrap().is_none());
+    }
+
+    #[test]
+    fn batch_delete_empty_ids() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        let (deleted, paths, payloads) = repo.batch_delete(&[]).unwrap();
+        assert_eq!(deleted, 0);
+        assert!(paths.is_empty());
+        assert!(payloads.is_empty());
+    }
+
+    #[test]
+    fn toggle_pin() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        let id = repo.insert(make_text_item("pin_test")).unwrap();
+        assert!(!repo.get_by_id(id).unwrap().unwrap().is_pinned);
+        let pinned = repo.toggle_pin(id).unwrap();
+        assert!(pinned);
+        assert!(repo.get_by_id(id).unwrap().unwrap().is_pinned);
+        let unpinned = repo.toggle_pin(id).unwrap();
+        assert!(!unpinned);
+    }
+
+    #[test]
+    fn toggle_favorite() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        let id = repo.insert(make_text_item("fav_test")).unwrap();
+        let fav = repo.toggle_favorite(id).unwrap();
+        assert!(fav);
+        let item = repo.get_by_id(id).unwrap().unwrap();
+        assert!(item.is_favorite);
+        assert!(item.favorite_order > 0);
+
+        let unfav = repo.toggle_favorite(id).unwrap();
+        assert!(!unfav);
+        let item = repo.get_by_id(id).unwrap().unwrap();
+        assert!(!item.is_favorite);
+        assert_eq!(item.favorite_order, 0);
+    }
+
+    #[test]
+    fn list_default_ordering() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        repo.insert(make_text_item("older")).unwrap();
+        repo.insert(make_text_item("newer")).unwrap();
+
+        let items = repo.list(QueryOptions::default()).unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items[0].sort_order > items[1].sort_order);
+    }
+
+    #[test]
+    fn list_with_search() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        repo.insert(make_text_item("hello world")).unwrap();
+        repo.insert(make_text_item("goodbye world")).unwrap();
+        repo.insert(make_text_item("hello rust")).unwrap();
+
+        let items = repo
+            .list(QueryOptions {
+                search: Some("hello".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(items.len(), 2);
+    }
+
+    #[test]
+    fn list_with_content_type_filter() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        repo.insert(make_text_item("text item")).unwrap();
+
+        let img_item = NewClipboardItem {
+            content_type: ContentType::Image,
+            content_hash: "img_hash".to_string(),
+            semantic_hash: "img_hash".to_string(),
+            image_path: Some("/fake/path.png".to_string()),
+            ..Default::default()
+        };
+        repo.insert(img_item).unwrap();
+
+        let text_only = repo
+            .list(QueryOptions {
+                content_type: Some("text".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(text_only.len(), 1);
+    }
+
+    #[test]
+    fn list_with_limit_and_offset() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        for i in 0..5 {
+            repo.insert(make_text_item(&format!("item_{i}"))).unwrap();
+        }
+
+        let items = repo
+            .list(QueryOptions {
+                limit: Some(2),
+                offset: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(items.len(), 2);
+    }
+
+    #[test]
+    fn count_items() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        for i in 0..3 {
+            repo.insert(make_text_item(&format!("count_{i}"))).unwrap();
+        }
+        let count = repo.count(QueryOptions::default()).unwrap();
+        assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn count_with_filter() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        repo.insert(make_text_item("fav count")).unwrap();
+        let id2 = repo.insert(make_text_item("fav count 2")).unwrap();
+        repo.toggle_favorite(id2).unwrap();
+
+        let fav_count = repo
+            .count(QueryOptions {
+                favorite_only: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(fav_count, 1);
+    }
+
+    #[test]
+    fn clear_history_preserves_pinned_and_favorites() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        let id1 = repo.insert(make_text_item("normal")).unwrap();
+        let id2 = repo.insert(make_text_item("pinned")).unwrap();
+        let id3 = repo.insert(make_text_item("favorite")).unwrap();
+        repo.toggle_pin(id2).unwrap();
+        repo.toggle_favorite(id3).unwrap();
+
+        let deleted = repo.clear_history(None, None).unwrap();
+        assert_eq!(deleted, 1);
+        assert!(repo.get_by_id(id1).unwrap().is_none());
+        assert!(repo.get_by_id(id2).unwrap().is_some());
+        assert!(repo.get_by_id(id3).unwrap().is_some());
+    }
+
+    #[test]
+    fn clear_all() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        repo.insert(make_text_item("all1")).unwrap();
+        let id2 = repo.insert(make_text_item("all2")).unwrap();
+        repo.toggle_pin(id2).unwrap();
+        repo.clear_all().unwrap();
+        assert_eq!(repo.count(QueryOptions::default()).unwrap(), 0);
+    }
+
+    #[test]
+    fn move_item_by_id_swaps_sort_order() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        let id1 = repo.insert(make_text_item("move_a")).unwrap();
+        let id2 = repo.insert(make_text_item("move_b")).unwrap();
+        let sort1 = repo.get_by_id(id1).unwrap().unwrap().sort_order;
+        let sort2 = repo.get_by_id(id2).unwrap().unwrap().sort_order;
+
+        repo.move_item_by_id(id1, id2).unwrap();
+        assert_eq!(repo.get_by_id(id1).unwrap().unwrap().sort_order, sort2);
+        assert_eq!(repo.get_by_id(id2).unwrap().unwrap().sort_order, sort1);
+    }
+
+    #[test]
+    fn bump_to_top() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        let id1 = repo.insert(make_text_item("bump1")).unwrap();
+        let id2 = repo.insert(make_text_item("bump2")).unwrap();
+        let sort2 = repo.get_by_id(id2).unwrap().unwrap().sort_order;
+
+        repo.bump_to_top(id1).unwrap();
+        let new_sort1 = repo.get_by_id(id1).unwrap().unwrap().sort_order;
+        assert!(new_sort1 > sort2);
+    }
+
+    #[test]
+    fn bump_to_top_skips_pinned() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        let id = repo.insert(make_text_item("pinned_bump")).unwrap();
+        repo.toggle_pin(id).unwrap();
+        let original_sort = repo.get_by_id(id).unwrap().unwrap().sort_order;
+        repo.bump_to_top(id).unwrap();
+        assert_eq!(
+            repo.get_by_id(id).unwrap().unwrap().sort_order,
+            original_sort
+        );
+    }
+
+    #[test]
+    fn update_text_content() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        let id = repo.insert(make_text_item("original text")).unwrap();
+        repo.update_text_content(id, "updated text").unwrap();
+        let item = repo.get_by_id(id).unwrap().unwrap();
+        assert_eq!(item.text_content.as_deref(), Some("updated text"));
+        assert_eq!(item.content_type, "text");
+        assert_eq!(item.char_count, Some(12));
+    }
+
+    #[test]
+    fn get_by_position() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        repo.insert(make_text_item("pos0")).unwrap();
+        repo.insert(make_text_item("pos1")).unwrap();
+
+        let first = repo.get_by_position(0, None).unwrap().unwrap();
+        assert_eq!(first.preview.as_deref(), Some("pos1"));
+        let second = repo.get_by_position(1, None).unwrap().unwrap();
+        assert_eq!(second.preview.as_deref(), Some("pos0"));
+    }
+
+    #[test]
+    fn enforce_max_count() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        for i in 0..5 {
+            repo.insert(make_text_item(&format!("enforce_{i}")))
+                .unwrap();
+        }
+        let (deleted, _, _) = repo.enforce_max_count(3, None).unwrap();
+        assert_eq!(deleted, 2);
+        assert_eq!(repo.count(QueryOptions::default()).unwrap(), 3);
+    }
+
+    #[test]
+    fn enforce_max_count_no_op_when_under_limit() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        repo.insert(make_text_item("under_limit")).unwrap();
+        let (deleted, _, _) = repo.enforce_max_count(10, None).unwrap();
+        assert_eq!(deleted, 0);
+    }
+
+    // ==================== SettingsRepository ====================
+
+    #[test]
+    fn settings_get_set() {
+        let db = temp_db();
+        let repo = SettingsRepository::new(&db);
+        repo.set("my_key", "my_value").unwrap();
+        assert_eq!(repo.get("my_key").unwrap(), Some("my_value".to_string()));
+    }
+
+    #[test]
+    fn settings_get_nonexistent() {
+        let db = temp_db();
+        let repo = SettingsRepository::new(&db);
+        assert_eq!(repo.get("no_such_key").unwrap(), None);
+    }
+
+    #[test]
+    fn settings_get_or_default() {
+        let db = temp_db();
+        let repo = SettingsRepository::new(&db);
+        assert_eq!(repo.get_or("missing", "fallback"), "fallback");
+        repo.set("present", "value").unwrap();
+        assert_eq!(repo.get_or("present", "fallback"), "value");
+    }
+
+    #[test]
+    fn settings_get_bool() {
+        let db = temp_db();
+        let repo = SettingsRepository::new(&db);
+        repo.set("flag_true", "true").unwrap();
+        repo.set("flag_false", "false").unwrap();
+        assert!(repo.get_bool("flag_true", false));
+        assert!(!repo.get_bool("flag_false", true));
+        assert!(repo.get_bool("missing_flag", true));
+    }
+
+    #[test]
+    fn settings_get_parsed() {
+        let db = temp_db();
+        let repo = SettingsRepository::new(&db);
+        repo.set("num", "42").unwrap();
+        assert_eq!(repo.get_parsed::<i32>("num"), Some(42));
+        assert_eq!(repo.get_parsed::<i32>("missing"), None);
+    }
+
+    #[test]
+    fn settings_get_batch() {
+        let db = temp_db();
+        let repo = SettingsRepository::new(&db);
+        repo.set("k1", "v1").unwrap();
+        repo.set("k2", "v2").unwrap();
+        let result = repo.get_batch(&["k1", "k2", "k3"]);
+        assert_eq!(result.get("k1").unwrap(), &Some("v1".to_string()));
+        assert_eq!(result.get("k2").unwrap(), &Some("v2".to_string()));
+        assert_eq!(result.get("k3").unwrap(), &None);
+    }
+
+    #[test]
+    fn settings_get_multiple() {
+        let db = temp_db();
+        let repo = SettingsRepository::new(&db);
+        repo.set("a", "1").unwrap();
+        repo.set("b", "2").unwrap();
+        let result = repo.get_multiple(&["a", "b", "c"]).unwrap();
+        assert_eq!(result.get("a").unwrap(), "1");
+        assert_eq!(result.get("b").unwrap(), "2");
+        assert!(!result.contains_key("c"));
+    }
+
+    #[test]
+    fn settings_get_all() {
+        let db = temp_db();
+        let repo = SettingsRepository::new(&db);
+        let all = repo.get_all().unwrap();
+        assert!(all.contains_key("global_shortcut"));
+    }
+
+    #[test]
+    fn settings_clear_all() {
+        let db = temp_db();
+        let repo = SettingsRepository::new(&db);
+        repo.set("extra", "val").unwrap();
+        repo.clear_all().unwrap();
+        assert!(repo.get_all().unwrap().is_empty());
+    }
+
+    #[test]
+    fn settings_upsert() {
+        let db = temp_db();
+        let repo = SettingsRepository::new(&db);
+        repo.set("upsert_key", "first").unwrap();
+        repo.set("upsert_key", "second").unwrap();
+        assert_eq!(repo.get("upsert_key").unwrap(), Some("second".to_string()));
+    }
+
+    // ==================== GroupRepository ====================
+
+    #[test]
+    fn group_create_and_list() {
+        let db = temp_db();
+        let repo = GroupRepository::new(&db);
+        let group = repo.create("Test Group", Some("#ff0000")).unwrap();
+        assert_eq!(group.name, "Test Group");
+        assert_eq!(group.color.as_deref(), Some("#ff0000"));
+        assert_eq!(group.item_count, 0);
+
+        let groups = repo.list_with_count().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "Test Group");
+    }
+
+    #[test]
+    fn group_rename() {
+        let db = temp_db();
+        let repo = GroupRepository::new(&db);
+        let group = repo.create("Old Name", None).unwrap();
+        repo.rename(group.id, "New Name").unwrap();
+        let groups = repo.list_with_count().unwrap();
+        assert_eq!(groups[0].name, "New Name");
+    }
+
+    #[test]
+    fn group_update_color() {
+        let db = temp_db();
+        let repo = GroupRepository::new(&db);
+        let group = repo.create("Colored", None).unwrap();
+        assert!(group.color.is_none());
+        repo.update_color(group.id, Some("#00ff00")).unwrap();
+        let groups = repo.list_with_count().unwrap();
+        assert_eq!(groups[0].color.as_deref(), Some("#00ff00"));
+    }
+
+    #[test]
+    fn group_delete() {
+        let db = temp_db();
+        let repo = GroupRepository::new(&db);
+        let group = repo.create("To Delete", None).unwrap();
+        repo.delete(group.id).unwrap();
+        assert!(repo.list_with_count().unwrap().is_empty());
+    }
+
+    #[test]
+    fn group_delete_cascades_items() {
+        let db = temp_db();
+        let group_repo = GroupRepository::new(&db);
+        let group = group_repo.create("Cascade Group", None).unwrap();
+
+        let clip_repo = ClipboardRepository::new(&db);
+        let mut item = make_text_item("grouped_item");
+        item.group_id = Some(group.id);
+        let id = clip_repo.insert(item).unwrap();
+
+        group_repo.delete(group.id).unwrap();
+        assert!(clip_repo.get_by_id(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn group_move_item() {
+        let db = temp_db();
+        let group_repo = GroupRepository::new(&db);
+        let group = group_repo.create("Move Target", None).unwrap();
+
+        let clip_repo = ClipboardRepository::new(&db);
+        let id = clip_repo.insert(make_text_item("movable")).unwrap();
+
+        group_repo.move_item_to_group(id, Some(group.id)).unwrap();
+        assert!(
+            clip_repo
+                .exists_by_hash(
+                    &clip_repo.get_by_id(id).unwrap().unwrap().content_hash,
+                    Some(group.id),
+                )
+                .unwrap()
+        );
+
+        group_repo.move_item_to_group(id, None).unwrap();
+        assert!(
+            clip_repo
+                .exists_by_hash(
+                    &clip_repo.get_by_id(id).unwrap().unwrap().content_hash,
+                    None,
+                )
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn group_delete_all() {
+        let db = temp_db();
+        let repo = GroupRepository::new(&db);
+        repo.create("G1", None).unwrap();
+        repo.create("G2", None).unwrap();
+        repo.delete_all().unwrap();
+        assert!(repo.list_with_count().unwrap().is_empty());
+    }
+
+    #[test]
+    fn group_item_count() {
+        let db = temp_db();
+        let group_repo = GroupRepository::new(&db);
+        let group = group_repo.create("Counting", None).unwrap();
+
+        let clip_repo = ClipboardRepository::new(&db);
+        let mut item1 = make_text_item("count_a");
+        item1.group_id = Some(group.id);
+        let mut item2 = make_text_item("count_b");
+        item2.group_id = Some(group.id);
+        clip_repo.insert(item1).unwrap();
+        clip_repo.insert(item2).unwrap();
+
+        let groups = group_repo.list_with_count().unwrap();
+        assert_eq!(groups[0].item_count, 2);
     }
 }

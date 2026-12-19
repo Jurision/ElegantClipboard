@@ -9,11 +9,13 @@ import {
   ClipboardPaste16Regular,
   ArrowDownload16Regular,
   Edit16Regular,
+  Translate16Regular,
   CheckmarkCircle16Filled,
   Circle16Regular,
 } from "@fluentui/react-icons";
 import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
+import { useShallow } from "zustand/react/shallow";
 import {
   CardFooter,
   FileContent,
@@ -50,6 +52,9 @@ import {
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
 import { useSortable, CSS } from "@/hooks/useSortableList";
+import { useTranslateAvailable } from "@/hooks/useTranslateAvailable";
+import { useTranslation } from "@/i18n";
+import { resolvePreviewFontFamilyCss } from "@/lib/fonts";
 import {
   contentTypeConfig,
   formatTime,
@@ -57,8 +62,12 @@ import {
   formatSize,
   getFileNameFromPath,
   parseFilePaths,
+  isImageFile,
 } from "@/lib/format";
+import { createLeaseManager } from "@/lib/lease-manager";
 import { logError } from "@/lib/logger";
+import { getPreviewPresentation } from "@/lib/preview-presentation";
+import { translateText } from "@/lib/translate";
 import { cn } from "@/lib/utils";
 import { useClipboardStore, ClipboardItem } from "@/stores/clipboard";
 import { useGroupStore } from "@/stores/groups";
@@ -75,35 +84,56 @@ interface ClipboardItemCardProps {
 }
 
 const clipboardActions = () => useClipboardStore.getState();
-const fileValidityCache = new Map<string, boolean>();
-let textPreviewLease = 0;
-let textPreviewWanted = false;
 
-async function acquireTextPreviewLease(): Promise<number> {
-  // lease 由后端 TEXT_PREVIEW_TOKEN 原子分配，与 invalidate 共享同一原子，
-  // 从结构上保证 invalidate 之后的旧 lease 必然 < 当前 TOKEN，promote 必失败。
-  const lease = await invoke<number>("allocate_text_preview_lease");
-  if (lease > textPreviewLease) {
-    textPreviewLease = lease;
-  }
-  textPreviewWanted = true;
-  return lease;
+// 批量检查队列：按 item id 请求后端解析 staged 路径
+interface ItemFileStatus {
+  all_exist: boolean;
+  resolved_paths: string[];
+  checks: Record<string, { exists: boolean; is_dir: boolean }>;
 }
 
-function revokeTextPreviewLease(lease: number): void {
-  if (textPreviewLease === lease) {
-    textPreviewLease += 1;
-    textPreviewWanted = false;
-  }
+interface PendingCheck {
+  id: number;
+  resolve: (result: ItemFileStatus) => void;
+  reject: (error: unknown) => void;
+}
+let pendingItemChecks: PendingCheck[] = [];
+let itemBatchTimer: ReturnType<typeof setTimeout> | null = null;
+const ITEM_BATCH_DELAY_MS = 50;
+
+function flushItemFileStatusBatch() {
+  if (pendingItemChecks.length === 0) return;
+  const batch = pendingItemChecks;
+  pendingItemChecks = [];
+
+  const ids = [...new Set(batch.map((c) => c.id))];
+  invoke<Record<string, ItemFileStatus>>("batch_get_item_file_status", { ids })
+    .then((results) => {
+      for (const check of batch) {
+        const status = results[String(check.id)] ?? results[check.id as unknown as keyof typeof results];
+        if (status) {
+          check.resolve(status);
+        } else {
+          check.reject(new Error(`No file status for item ${check.id}`));
+        }
+      }
+    })
+    .catch((error) => {
+      logError("batch_get_item_file_status failed:", error);
+      for (const check of batch) {
+        check.reject(error);
+      }
+    });
 }
 
-function isTextPreviewLeaseCurrent(lease: number): boolean {
-  return textPreviewLease === lease;
+function batchGetItemFileStatus(id: number): Promise<ItemFileStatus> {
+  return new Promise((resolve, reject) => {
+    pendingItemChecks.push({ id, resolve, reject });
+    if (itemBatchTimer) clearTimeout(itemBatchTimer);
+    itemBatchTimer = setTimeout(flushItemFileStatusBatch, ITEM_BATCH_DELAY_MS);
+  });
 }
-
-function isTextPreviewWanted(): boolean {
-  return textPreviewWanted;
-}
+const textPreviewLM = createLeaseManager("allocate_text_preview_lease");
 
 // ============ 主卡片组件 ============
 
@@ -144,6 +174,7 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
   sortId,
   isDragOverlay = false,
 }: ClipboardItemCardProps) {
+  const { t } = useTranslation();
   // 每张卡片自行订阅 activeIndex，只有选中态变化的卡片才重渲染
   const isActiveIndex = useClipboardStore(
     (s) => index !== undefined && index >= 0 && s.activeIndex === index,
@@ -153,6 +184,38 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
   const toggleSelect = useClipboardStore((s) => s.toggleSelect);
   const keyboardNavEnabled = useUISettings((s) => s.keyboardNavigation);
   const isActive = isActiveIndex && keyboardNavEnabled;
+
+  // 合并高频变化的UI设置为单次订阅，避免17个独立selector的开销
+  const uiSettings = useUISettings(
+    useShallow((s) => ({
+      cardMaxLines: s.cardMaxLines,
+      showTime: s.showTime,
+      showCharCount: s.showCharCount,
+      showByteSize: s.showByteSize,
+      showSourceApp: s.showSourceApp,
+      sourceAppDisplay: s.sourceAppDisplay,
+      showDragAreaIndicator: s.showDragAreaIndicator,
+      textPreviewEnabled: s.textPreviewEnabled,
+      hoverPreviewDelay: s.hoverPreviewDelay,
+      previewPosition: s.previewPosition,
+      sharpCorners: s.sharpCorners,
+      timeFormat: s.timeFormat,
+    })),
+  );
+  const {
+    cardMaxLines,
+    showTime,
+    showCharCount,
+    showByteSize,
+    showSourceApp,
+    sourceAppDisplay,
+    showDragAreaIndicator,
+    textPreviewEnabled,
+    hoverPreviewDelay,
+    previewPosition,
+    sharpCorners,
+    timeFormat,
+  } = uiSettings;
   const {
     togglePin,
     toggleFavorite,
@@ -161,22 +224,18 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
     pasteContent,
     pasteAsPlainText,
   } = clipboardActions();
-  const cardMaxLines = useUISettings((s) => s.cardMaxLines);
-  const showTime = useUISettings((s) => s.showTime);
-  const showCharCount = useUISettings((s) => s.showCharCount);
-  const showByteSize = useUISettings((s) => s.showByteSize);
-  const showSourceApp = useUISettings((s) => s.showSourceApp);
-  const sourceAppDisplay = useUISettings((s) => s.sourceAppDisplay);
-  const showDragAreaIndicator = useUISettings((s) => s.showDragAreaIndicator);
-  const textPreviewEnabled = useUISettings((s) => s.textPreviewEnabled);
-  const hoverPreviewDelay = useUISettings((s) => s.hoverPreviewDelay);
-  const previewPosition = useUISettings((s) => s.previewPosition);
-  const sharpCorners = useUISettings((s) => s.sharpCorners);
+
+  const translateAvailable = useTranslateAvailable();
+  const [translateStatus, setTranslateStatus] = useState<"idle" | "loading" | "done" | "error">("idle");
+  const [translatedText, setTranslatedText] = useState("");
 
   const [justPasted, setJustPasted] = useState(false);
+  const [justCopied, setJustCopied] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [fileListItems, setFileListItems] = useState<FileListItem[]>([]);
-  const { groups, moveItemToGroup } = useGroupStore();
+  const { groups, moveItemToGroup } = useGroupStore(
+    useShallow((s) => ({ groups: s.groups, moveItemToGroup: s.moveItemToGroup })),
+  );
   const selectedGroupId = useClipboardStore((s) => s.selectedGroupId);
   const textPreviewTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const textPreviewVisibleRef = useRef(false);
@@ -194,55 +253,62 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
   const [runtimeFilesValid, setRuntimeFilesValid] = useState<
     boolean | undefined
   >(undefined);
+  const [resolvedFilePaths, setResolvedFilePaths] = useState<string[]>([]);
 
   useEffect(() => {
     if (item.content_type !== "files") {
       setRuntimeFilesValid(undefined);
+      setResolvedFilePaths([]);
       return;
     }
 
     if (item.files_valid !== undefined) {
       setRuntimeFilesValid(item.files_valid);
+      setResolvedFilePaths(filePaths);
       return;
     }
 
     if (filePaths.length === 0) {
       setRuntimeFilesValid(false);
+      setResolvedFilePaths([]);
       return;
     }
 
-    const cacheKey = item.file_paths ?? filePaths.join("\n");
-    const cached = fileValidityCache.get(cacheKey);
-    if (cached !== undefined) {
-      setRuntimeFilesValid(cached);
+    // 图片文件靠预览图加载失败自然反馈，不需要检查存在性
+    const isSingleImageFile = filePaths.length === 1 && isImageFile(filePaths[0]);
+    if (isSingleImageFile) {
+      setRuntimeFilesValid(undefined);
+      setResolvedFilePaths(filePaths);
       return;
     }
 
     let cancelled = false;
-    invoke<Record<string, { exists: boolean; is_dir: boolean }>>(
-      "check_files_exist",
-      { paths: filePaths },
-    )
-      .then((checkResult) => {
-        const allExist = filePaths.every((path) => checkResult[path]?.exists);
-        fileValidityCache.set(cacheKey, allExist);
-        if (!cancelled) setRuntimeFilesValid(allExist);
+    batchGetItemFileStatus(item.id)
+      .then((status) => {
+        if (!cancelled) {
+          setRuntimeFilesValid(status.all_exist);
+          setResolvedFilePaths(status.resolved_paths);
+        }
       })
       .catch((error) => {
-        logError("Failed to check files exist:", error);
-        if (!cancelled) setRuntimeFilesValid(undefined);
+        logError("Failed to check item file status:", error);
+        if (!cancelled) {
+          setRuntimeFilesValid(undefined);
+          setResolvedFilePaths(filePaths);
+        }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [item.content_type, item.files_valid, item.file_paths, filePaths]);
+  }, [item.content_type, item.files_valid, item.file_paths, item.id, filePaths]);
 
   const effectiveFilesValid = item.files_valid ?? runtimeFilesValid;
+  const effectiveFilePaths = resolvedFilePaths.length > 0 ? resolvedFilePaths : filePaths;
   const filesInvalid =
     item.content_type === "files" && effectiveFilesValid === false;
   const isTextLikeContent =
-    item.content_type === "text" || item.content_type === "html" || item.content_type === "rtf";
+    item.content_type === "text" || item.content_type === "html" || item.content_type === "rtf" || item.content_type === "url";
 
   const {
     attributes,
@@ -273,7 +339,6 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
   const config = contentTypeConfig[item.content_type] || contentTypeConfig.text;
   const dragHandleWidth = "clamp(40px, 14%, 72px)";
 
-  const timeFormat = useUISettings((s) => s.timeFormat);
 
   const metaItems = useMemo(() => {
     const items: string[] = [];
@@ -296,7 +361,7 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
     textPreviewReqIdRef.current += 1;
     const closingLease = textPreviewLeaseRef.current;
     if (closingLease !== null) {
-      revokeTextPreviewLease(closingLease);
+      textPreviewLM.revoke(closingLease);
       textPreviewLeaseRef.current = null;
     }
     clearTextPreviewTimer();
@@ -342,13 +407,13 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
     if (!textPreviewEnabled || !isTextLikeContent || !textPreviewAnchorRef.current) {
       return;
     }
-    if (!textPreviewHoveringRef.current || reqId !== textPreviewReqIdRef.current || !isTextPreviewLeaseCurrent(lease)) return;
+    if (!textPreviewHoveringRef.current || reqId !== textPreviewReqIdRef.current || !textPreviewLM.isCurrent(lease)) return;
     const textContent = await resolveTextPreviewContent();
     if (!textContent) return;
-    if (!textPreviewHoveringRef.current || reqId !== textPreviewReqIdRef.current || !isTextPreviewLeaseCurrent(lease)) return;
+    if (!textPreviewHoveringRef.current || reqId !== textPreviewReqIdRef.current || !textPreviewLM.isCurrent(lease)) return;
 
     const bounds = await getPreviewBounds(previewPosition, textPreviewAnchorRef.current);
-    if (!textPreviewHoveringRef.current || reqId !== textPreviewReqIdRef.current || !isTextPreviewLeaseCurrent(lease)) return;
+    if (!textPreviewHoveringRef.current || reqId !== textPreviewReqIdRef.current || !textPreviewLM.isCurrent(lease)) return;
     const availableCssW = Math.max(260, Math.floor(bounds.maxW / bounds.scale));
     const availableCssH = Math.max(140, Math.floor(bounds.maxH / bounds.scale));
     const sampled = sampleTextPreview(textContent);
@@ -381,8 +446,7 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
     const centeredY = Math.round(bounds.cardCenterY - winH / 2);
     const winY = Math.max(bounds.monY, Math.min(centeredY, bounds.monBottom - winH));
     const align = bounds.side === "left" ? "right" : "left";
-    const theme =
-      document.documentElement.classList.contains("dark") ? "dark" : "light";
+    const presentation = getPreviewPresentation();
 
     try {
       const uiState = useUISettings.getState();
@@ -393,16 +457,23 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
         winWidth: winW,
         winHeight: winH,
         align,
-        theme,
-        sharpCorners,
-        windowEffect: uiState.windowEffect,
-        fontFamily: uiState.previewFont || null,
+        theme: presentation.theme,
+        sharpCorners: presentation.sharpCorners,
+        colorTheme: presentation.colorTheme,
+        systemAccent: presentation.systemAccent,
+        windowEffect: presentation.windowEffect,
+        uiFontFamily: presentation.uiFontFamily,
+        fontFamily: resolvePreviewFontFamilyCss(
+          uiState.previewFont,
+          uiState.cardFont,
+          uiState.customFont,
+        ),
         fontSize: uiState.previewFontSize,
         token: lease,
       });
-      if (!textPreviewHoveringRef.current || reqId !== textPreviewReqIdRef.current || !isTextPreviewLeaseCurrent(lease)) {
+      if (!textPreviewHoveringRef.current || reqId !== textPreviewReqIdRef.current || !textPreviewLM.isCurrent(lease)) {
         textPreviewVisibleRef.current = false;
-        if (!isTextPreviewWanted()) {
+        if (!textPreviewLM.isWanted()) {
           invoke("hide_text_preview", { token: lease }).catch((error) => {
             logError("Failed to hide text preview after stale show:", error);
           });
@@ -423,10 +494,10 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
     const reqId = textPreviewReqIdRef.current;
     clearTextPreviewTimer();
     void (async () => {
-      const lease = await acquireTextPreviewLease();
+      const lease = await textPreviewLM.acquire();
       // 异步分配期间用户可能已离开或触发新悬停，重新校验后再装定时器
       if (!textPreviewHoveringRef.current || reqId !== textPreviewReqIdRef.current) {
-        revokeTextPreviewLease(lease);
+        textPreviewLM.revoke(lease);
         return;
       }
       textPreviewLeaseRef.current = lease;
@@ -487,6 +558,31 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
     return () => { unlisten.then((fn) => fn()); };
   }, [hideTextPreview]);
 
+  const triggerTranslate = useCallback(async (forceRedo = false) => {
+    let shouldTranslate = true;
+    setTranslateStatus((prev) => {
+      if (prev !== "idle" && !forceRedo) { shouldTranslate = false; return "idle"; }
+      return "loading";
+    });
+    setTranslatedText("");
+    if (!shouldTranslate) return;
+    try {
+      const text = await resolveTextPreviewContent();
+      if (!text.trim()) { setTranslateStatus("idle"); return; }
+      const result = await translateText(text);
+      setTranslatedText(result);
+      setTranslateStatus("done");
+    } catch (error) {
+      setTranslatedText(String(error));
+      setTranslateStatus("error");
+    }
+  }, [resolveTextPreviewContent]);
+
+  const handleTranslateClick = useCallback((e: React.MouseEvent) => {
+    e.stopPropagation();
+    triggerTranslate();
+  }, [triggerTranslate]);
+
   const handlePaste = (e: React.MouseEvent) => {
     if (batchMode) {
       toggleSelect(item.id, index ?? 0, e.shiftKey);
@@ -502,6 +598,8 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
   const handleCopy = (e: React.MouseEvent) => {
     e.stopPropagation();
     copyToClipboard(item.id);
+    setJustCopied(true);
+    setTimeout(() => setJustCopied(false), 700);
   };
   const handleCopyCtxMenu = () => copyToClipboard(item.id);
   const handleTogglePin = (e: React.MouseEvent) => {
@@ -518,9 +616,9 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
   };
 
   const handleShowInExplorer = async () => {
-    if (filePaths.length > 0) {
+    if (effectiveFilePaths.length > 0) {
       try {
-        await invoke("show_in_explorer", { path: filePaths[0] });
+        await invoke("show_in_explorer", { path: effectiveFilePaths[0] });
       } catch (error) {
         logError("Failed to show in explorer:", error);
       }
@@ -538,12 +636,10 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
   const handleShowDetails = async () => {
     if (filePaths.length === 0) return;
     try {
-      const checkResult = await invoke<
-        Record<string, { exists: boolean; is_dir: boolean }>
-      >("check_files_exist", { paths: filePaths });
+      const status = await invoke<ItemFileStatus>("get_item_file_status", { id: item.id });
       const items: FileListItem[] = filePaths.map((path) => {
         const name = getFileNameFromPath(path);
-        const info = checkResult[path] ?? { exists: false, is_dir: false };
+        const info = status.checks[path] ?? { exists: false, is_dir: false };
         return { name, path, isDir: info.is_dir, exists: info.exists };
       });
       setFileListItems(items);
@@ -554,9 +650,9 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
   };
 
   const handleSaveAs = async () => {
-    // 图片从 image_path 保存，文件取第一个
+    // 图片从 image_path 保存，文件取第一个 resolved 路径
     const sourcePath =
-      item.content_type === "image" ? item.image_path : filePaths[0];
+      item.content_type === "image" ? item.image_path : effectiveFilePaths[0];
     if (!sourcePath) return;
     try {
       await invoke("save_file_as", { sourcePath });
@@ -580,15 +676,22 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
     <div ref={setNodeRef} style={style}>
       <Card
         className={cn(
-        "group relative cursor-pointer overflow-hidden shadow-none dark:shadow-[inset_0_0.5px_0_0_rgba(255,255,255,0.09),0_2px_8px_-1px_rgba(0,0,0,0.5)] hover:shadow-sm dark:hover:shadow-[inset_0_0.5px_0_0_rgba(255,255,255,0.12),0_4px_12px_-2px_rgba(0,0,0,0.6)] hover:border-primary/30 ring-1 ring-black/4 dark:ring-white/10",
-          isDragOverlay && "shadow-lg border-primary cursor-move",
+          "group relative cursor-pointer overflow-hidden border hover:border-primary-subtle-strong",
+          !showDragAreaIndicator && "transition-surface hover:bg-accent/50",
+          isDragOverlay && "elevation-floating border-primary cursor-move",
           justPasted && "animate-paste-flash",
-          isActive && "bg-accent shadow-sm",
-          batchMode && isSelected && "bg-primary/5",
+          isActive && "bg-accent border-primary-subtle",
+          batchMode && isSelected && "bg-primary-faint",
           batchMode && !isSelected && "opacity-90",
         )}
         onClick={handlePaste}
       >
+        {justPasted && <div className="paste-flash-overlay" />}
+        {justCopied && (
+          <div className="copy-success-overlay">
+            <CheckmarkCircle16Filled className="copy-success-icon w-8 h-8 text-primary" />
+          </div>
+        )}
         {!isDragging && !isDragOverlay && !batchMode && (
           <>
             <button
@@ -599,20 +702,20 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
               data-drag-handle="true"
               onClick={(e) => e.stopPropagation()}
               className={cn(
-                "absolute inset-y-0 left-0 z-10 flex items-center justify-center rounded-l-lg cursor-move",
+                "absolute inset-y-0 left-0 z-10 flex items-center justify-center rounded-l-md cursor-move",
                 showDragAreaIndicator
-                  ? "border-r border-dashed border-primary/40 bg-primary/15 text-primary opacity-0 group-hover:opacity-90 transition-[opacity,colors] duration-150 hover:bg-primary/25 hover:text-primary"
+                  ? "border-r border-dashed border-primary-subtle-strong bg-primary-subtle-active text-primary opacity-0 group-hover:opacity-90 transition-[opacity,colors] duration-150 hover:bg-primary-subtle-active hover:text-primary"
                   : "border-r border-transparent bg-transparent text-transparent opacity-0",
               )}
               style={{ width: dragHandleWidth }}
-              aria-label="拖拽区域"
+              aria-label={t("clipboard.card.dragAreaAria")}
               tabIndex={showDragAreaIndicator ? 0 : -1}
             >
               <span
                 aria-hidden
-                className="pointer-events-none text-[10px] leading-tight text-center text-primary/80"
+                className="pointer-events-none text-micro leading-tight text-center text-primary/80"
               >
-                拖拽区域
+                {t("clipboard.card.dragArea")}
               </span>
             </button>
 
@@ -623,33 +726,33 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
               data-drag-handle="true"
               onClick={(e) => e.stopPropagation()}
               className={cn(
-                "absolute inset-y-0 right-0 z-10 flex items-center justify-center rounded-r-lg cursor-move",
+                "absolute inset-y-0 right-0 z-10 flex items-center justify-center rounded-r-md cursor-move",
                 showDragAreaIndicator
-                  ? "border-l border-dashed border-primary/40 bg-primary/15 text-primary opacity-0 group-hover:opacity-90 transition-[opacity,colors] duration-150 hover:bg-primary/25 hover:text-primary"
+                  ? "border-l border-dashed border-primary-subtle-strong bg-primary-subtle-active text-primary opacity-0 group-hover:opacity-90 transition-[opacity,colors] duration-150 hover:bg-primary-subtle-active hover:text-primary"
                   : "border-l border-transparent bg-transparent text-transparent opacity-0",
               )}
               style={{ width: dragHandleWidth }}
-              aria-label="拖拽区域"
+              aria-label={t("clipboard.card.dragAreaAria")}
               tabIndex={showDragAreaIndicator ? 0 : -1}
             >
               <span
                 aria-hidden
-                className="pointer-events-none text-[10px] leading-tight text-center text-primary/80"
+                className="pointer-events-none text-micro leading-tight text-center text-primary/80"
               >
-                拖拽区域
+                {t("clipboard.card.dragArea")}
               </span>
             </button>
 
             {showDragAreaIndicator && (
               <div
                 aria-hidden
-                className="pointer-events-none absolute inset-y-0 z-6 flex items-center justify-center bg-amber-500/12 opacity-0 group-hover:opacity-100 transition-opacity duration-150"
+                className="pointer-events-none absolute inset-y-0 z-6 flex items-center justify-center bg-status-warning-subtle opacity-0 group-hover:opacity-100 transition-opacity duration-150"
                 style={{ left: dragHandleWidth, right: dragHandleWidth }}
               >
                 <div className="text-center">
-                  <div className="text-[10px] leading-none text-amber-700/80 dark:text-amber-300/80">粘贴、预览触发区域</div>
-                  <div className="mt-0.5 text-[10px] leading-none text-amber-700/80 dark:text-amber-300/80">点击卡片可粘贴</div>
-                  <div className="mt-0.5 text-[10px] leading-none text-amber-700/80 dark:text-amber-300/80">可在设置中关闭</div>
+                  <div className="text-micro leading-none text-status-warning">{t("clipboard.card.pasteZoneHint")}</div>
+                  <div className="mt-0.5 text-micro leading-none text-status-warning">{t("clipboard.card.clickToPaste")}</div>
+                  <div className="mt-0.5 text-micro leading-none text-status-warning">{t("clipboard.card.disableInSettings")}</div>
                 </div>
               </div>
             )}
@@ -657,7 +760,7 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
         )}
         <div className="flex">
           <div className={cn(
-            "flex items-center justify-center shrink-0 overflow-hidden border-r transition-all duration-200 ease-out",
+            "flex items-center justify-center shrink-0 overflow-hidden border-r transition-surface ease-out",
             batchMode ? "w-8 border-border/30" : "w-0 border-transparent"
           )}>
             {isSelected
@@ -674,6 +777,8 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
               isDragOverlay={isDragOverlay}
               sourceAppName={showSourceApp && sourceAppDisplay !== "icon" ? item.source_app_name : undefined}
               sourceAppIcon={showSourceApp && sourceAppDisplay !== "name" ? item.source_app_icon : undefined}
+              imageWidth={item.image_width}
+              imageHeight={item.image_height}
             />
           ) : item.content_type === "files" ? (
             <FileContent
@@ -695,11 +800,9 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
               onMouseLeave={handleTextMouseLeave}
               onWheel={handleTextWheel}
             >
-              <pre
+              <div
                 className="clipboard-content leading-relaxed text-foreground/90 whitespace-pre-wrap break-all m-0"
                 style={{
-                  fontFamily: "var(--card-font-family)",
-                  fontSize: "var(--card-font-size, 14px)",
                   display: "-webkit-box",
                   WebkitLineClamp: cardMaxLines,
                   WebkitBoxOrient: "vertical",
@@ -707,7 +810,7 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
                 }}
               >
                 <HighlightText text={item.preview || item.text_content || `[${config.label}]`} />
-              </pre>
+              </div>
               <CardFooter
                 metaItems={metaItems}
                 index={index}
@@ -726,6 +829,8 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
               onToggleFavorite={handleToggleFavorite}
               onCopy={handleCopy}
               onDelete={handleDelete}
+              onTranslate={translateAvailable && isTextLikeContent ? handleTranslateClick : undefined}
+              translateActive={translateStatus !== "idle"}
             />
           )}
 
@@ -740,6 +845,22 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
           )}
         </div>
       </Card>
+      {translateStatus !== "idle" && (
+        <div
+          className="mt-1 rounded-md border bg-muted-surface-subtle px-3 py-2"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {translateStatus === "loading" && (
+            <span className="text-xs text-muted-foreground">{t("clipboard.card.translating")}</span>
+          )}
+          {(translateStatus === "done" || translateStatus === "error") && (
+            <p className={cn(
+              "text-sm leading-relaxed whitespace-pre-wrap select-text cursor-text",
+              translateStatus === "error" && "text-destructive",
+            )}>{translatedText}</p>
+          )}
+        </div>
+      )}
     </div>
   );
 
@@ -754,33 +875,34 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
   // 上下文菜单配置
   const contextMenuItems: ContextMenuItemConfig[] | null = (() => {
     if (isDragOverlay || batchMode) return null;
-    // 文本类内容（text/html/rtf）可编辑
-    if (item.content_type === "text" || item.content_type === "html" || item.content_type === "rtf") {
+    // 文本类内容（text/html/rtf/url）可编辑
+    if (item.content_type === "text" || item.content_type === "html" || item.content_type === "rtf" || item.content_type === "url") {
       return [
-        { icon: ClipboardPaste16Regular, label: "粘贴", onClick: () => pasteContent(item.id) },
-        { icon: TextDescription16Regular, label: "粘贴为纯文本", onClick: () => pasteAsPlainText(item.id) },
-        { icon: Copy16Regular, label: "复制", onClick: handleCopyCtxMenu },
-        { icon: Edit16Regular, label: "编辑", onClick: handleEdit },
-        { icon: Delete16Regular, label: "删除", onClick: () => deleteItem(item.id), destructive: true, separator: true },
+        { icon: ClipboardPaste16Regular, label: t("clipboard.contextMenu.paste"), onClick: () => pasteContent(item.id) },
+        { icon: TextDescription16Regular, label: t("clipboard.contextMenu.pastePlainText"), onClick: () => pasteAsPlainText(item.id) },
+        { icon: Copy16Regular, label: t("clipboard.contextMenu.copy"), onClick: handleCopyCtxMenu },
+        ...(translateAvailable ? [{ icon: Translate16Regular, label: t("clipboard.contextMenu.translate"), onClick: () => triggerTranslate(true) }] : []),
+        { icon: Edit16Regular, label: t("clipboard.contextMenu.edit"), onClick: handleEdit },
+        { icon: Delete16Regular, label: t("clipboard.contextMenu.delete"), onClick: () => deleteItem(item.id), destructive: true, separator: true },
       ];
     }
     if (item.content_type === "files") {
       return [
-        { icon: ClipboardPaste16Regular, label: "粘贴", onClick: () => pasteContent(item.id) },
-        { icon: TextDescription16Regular, label: "粘贴为路径", onClick: handlePasteAsPath },
-        { icon: FolderOpen16Regular, label: "在资源管理器中显示", onClick: handleShowInExplorer, disabled: filesInvalid },
-        { icon: ArrowDownload16Regular, label: "另存为", onClick: handleSaveAs, disabled: filesInvalid },
-        { icon: Info16Regular, label: "查看详细信息", onClick: handleShowDetails, disabled: filesInvalid },
-        { icon: Delete16Regular, label: "删除", onClick: () => deleteItem(item.id), destructive: true, separator: true },
+        { icon: ClipboardPaste16Regular, label: t("clipboard.contextMenu.paste"), onClick: () => pasteContent(item.id) },
+        { icon: TextDescription16Regular, label: t("clipboard.contextMenu.pasteAsPath"), onClick: handlePasteAsPath },
+        { icon: FolderOpen16Regular, label: t("clipboard.contextMenu.showInExplorer"), onClick: handleShowInExplorer, disabled: filesInvalid },
+        { icon: ArrowDownload16Regular, label: t("clipboard.contextMenu.saveAs"), onClick: handleSaveAs, disabled: filesInvalid },
+        { icon: Info16Regular, label: t("clipboard.contextMenu.viewDetails"), onClick: handleShowDetails, disabled: filesInvalid },
+        { icon: Delete16Regular, label: t("clipboard.contextMenu.delete"), onClick: () => deleteItem(item.id), destructive: true, separator: true },
       ];
     }
     if (item.content_type === "image" && item.image_path) {
       return [
-        { icon: ClipboardPaste16Regular, label: "粘贴", onClick: () => pasteContent(item.id) },
-        { icon: Copy16Regular, label: "复制", onClick: handleCopyCtxMenu },
-        { icon: FolderOpen16Regular, label: "在资源管理器中显示", onClick: handleShowImageInExplorer },
-        { icon: ArrowDownload16Regular, label: "另存为", onClick: handleSaveAs },
-        { icon: Delete16Regular, label: "删除", onClick: () => deleteItem(item.id), destructive: true, separator: true },
+        { icon: ClipboardPaste16Regular, label: t("clipboard.contextMenu.paste"), onClick: () => pasteContent(item.id) },
+        { icon: Copy16Regular, label: t("clipboard.contextMenu.copy"), onClick: handleCopyCtxMenu },
+        { icon: FolderOpen16Regular, label: t("clipboard.contextMenu.showInExplorer"), onClick: handleShowImageInExplorer },
+        { icon: ArrowDownload16Regular, label: t("clipboard.contextMenu.saveAs"), onClick: handleSaveAs },
+        { icon: Delete16Regular, label: t("clipboard.contextMenu.delete"), onClick: () => deleteItem(item.id), destructive: true, separator: true },
       ];
     }
     return null;
