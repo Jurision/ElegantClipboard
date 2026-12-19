@@ -1,24 +1,67 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useMemo } from "react";
 import {
   Checkmark16Filled,
   Desktop16Regular,
 } from "@fluentui/react-icons";
 import { invoke } from "@tauri-apps/api/core";
+import { SettingsCard, SettingsCardHeader } from "@/components/settings/SettingSection";
 import { Label } from "@/components/ui/label";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
+import { useTranslation } from "@/i18n";
 import { logError } from "@/lib/logger";
-import { getAccentColor, subscribeAccentColor } from "@/lib/theme-applier";
-import { useUISettings, ColorTheme, DarkMode, WindowEffect } from "@/stores/ui-settings";
+import {
+  FALLBACK_SYSTEM_ACCENT,
+  getAccentColor,
+  subscribeAccentColor,
+} from "@/lib/theme-applier";
+import { cn } from "@/lib/utils";
+import { useUISettings, ColorTheme, WindowEffect } from "@/stores/ui-settings";
 
-const DARK_MODE_OPTIONS: { value: DarkMode; label: string }[] = [
-  { value: "auto", label: "跟随系统" },
-  { value: "light", label: "浅色" },
-  { value: "dark", label: "深色" },
+// 过滤艺术字体的关键词（大小写不敏感）
+const ART_FONT_PATTERNS = /^(Webdings|Wingdings|MT Extra|Symbol|Bookshelf Symbol|MS Outlook|High Tower Text|Pristina|Jokerman|Vivaldi|Kristen IT|French Script|Playbill|Mistral|Papyrus)/i;
+
+const DARK_MODE_OPTIONS = [
+  { value: "auto" as const, labelKey: "settings.theme.darkAuto" as const },
+  { value: "light" as const, labelKey: "settings.theme.darkLight" as const },
+  { value: "dark" as const, labelKey: "settings.theme.darkDark" as const },
 ];
 
-function FontSettingGroup({ label, fonts, font, onFontChange, fontSize, onFontSizeChange, min, max }: {
+function ThemeColorSwatch({
+  themeId,
+  systemAccent,
+}: {
+  themeId: ColorTheme;
+  systemAccent: string | null;
+}) {
+  const themeClass =
+    themeId === "default"
+      ? "theme-swatch-default"
+      : themeId === "system"
+        ? "theme-system"
+        : `theme-${themeId}`;
+  const accentStyle =
+    themeId === "system"
+      ? (() => {
+          const parts = (systemAccent ?? FALLBACK_SYSTEM_ACCENT).split(" ");
+          return {
+            "--system-accent-h": parts[0],
+            "--system-accent-s": parts[1] || "65%",
+            "--system-accent-l": parts[2] || "50%",
+          } as React.CSSProperties;
+        })()
+      : undefined;
+
+  return (
+    <div className={cn("flex gap-1.5 shrink-0", themeClass)} style={accentStyle}>
+      <div className="w-8 h-8 rounded-md elevation-control bg-primary" />
+      <div className="w-8 h-8 rounded-md border elevation-control bg-secondary" />
+    </div>
+  );
+}
+
+function FontSettingGroup({ label, fonts, font, onFontChange, fontSize, onFontSizeChange, min, max, defaultFontLabel, fontSizeLabel }: {
   label: string;
   fonts: string[];
   font: string;
@@ -27,23 +70,33 @@ function FontSettingGroup({ label, fonts, font, onFontChange, fontSize, onFontSi
   onFontSizeChange: (v: number) => void;
   min: number;
   max: number;
+  defaultFontLabel: string;
+  fontSizeLabel: string;
 }) {
+  const [open, setOpen] = useState(false);
+
   return (
     <div className="space-y-3">
       <Label className="text-xs font-medium">{label}</Label>
-      <Select value={font || "__default__"} onValueChange={(v) => onFontChange(v === "__default__" ? "" : v)}>
+      <Select
+        value={font || "__default__"}
+        onValueChange={(v) => onFontChange(v === "__default__" ? "" : v)}
+        onOpenChange={setOpen}
+      >
         <SelectTrigger className="w-full h-8 text-xs">
-          <SelectValue />
+          <span className="line-clamp-1">{font || defaultFontLabel}</span>
         </SelectTrigger>
-        <SelectContent className="max-h-64 overflow-y-auto">
-          <SelectItem value="__default__" className="text-xs">默认字体</SelectItem>
-          {fonts.map((f) => (
-            <SelectItem key={f} value={f} className="text-xs">{f}</SelectItem>
-          ))}
-        </SelectContent>
+        {open && (
+          <SelectContent className="max-h-64 overflow-y-auto">
+            <SelectItem value="__default__" className="text-xs">{defaultFontLabel}</SelectItem>
+            {fonts.map((f) => (
+              <SelectItem key={f} value={f} className="text-xs">{f}</SelectItem>
+            ))}
+          </SelectContent>
+        )}
       </Select>
       <div className="flex items-center justify-between">
-        <Label className="text-xs">字号</Label>
+        <Label className="text-xs">{fontSizeLabel}</Label>
         <span className="text-xs font-medium tabular-nums">{fontSize}px</span>
       </div>
       <Slider value={[fontSize]} onValueChange={(v) => onFontSizeChange(v[0])} min={min} max={max} step={1} />
@@ -52,6 +105,7 @@ function FontSettingGroup({ label, fonts, font, onFontChange, fontSize, onFontSi
 }
 
 export function ThemeTab() {
+  const { t } = useTranslation();
   const {
     colorTheme, setColorTheme, sharpCorners, setSharpCorners, darkMode, setDarkMode,
     windowEffect, setWindowEffect, customFont, setCustomFont, uiFontSize, setUIFontSize,
@@ -65,66 +119,55 @@ export function ThemeTab() {
   // 强调色变化时重新渲染
   useEffect(() => subscribeAccentColor(setSystemAccentColor), []);
 
-  // 加载系统字体列表
+  // 加载系统字体列表（过滤掉艺术字体）
   useEffect(() => {
     invoke<string[]>("get_system_fonts")
-      .then(setSystemFonts)
+      .then((fonts) => setSystemFonts(fonts.filter((f) => !ART_FONT_PATTERNS.test(f))))
       .catch((error) => {
         logError("Failed to load system fonts:", error);
       });
   }, []);
 
-  const themes: {
-    id: ColorTheme;
-    name: string;
-    description: string;
-    icon?: React.ComponentType<{ className?: string }>;
-    getPreview: () => { primary: string; secondary: string };
-  }[] = [
+  const themes = useMemo(() => [
     {
-      id: "system",
-      name: "跟随系统",
+      id: "system" as ColorTheme,
+      name: t("settings.theme.system"),
       description: systemAccentColor
-        ? "当前系统强调色"
-        : "自动适配系统强调色",
+        ? t("settings.theme.systemAccentCurrent")
+        : t("settings.theme.systemAccentAuto"),
       icon: Desktop16Regular,
-      getPreview: () => {
-        if (!systemAccentColor) return { primary: "#0078d4", secondary: "#f0f0f0" };
-        const parts = systemAccentColor.split(" ");
-        return {
-          primary: `hsl(${parts[0]} ${parts[1] || "65%"} ${parts[2] || "50%"})`,
-          secondary: `hsl(${parts[0]} 40% 95%)`,
-        };
-      },
     },
     {
-      id: "default",
-      name: "经典黑白",
-      description: "经典黑白灰配色，简约大气",
-      getPreview: () => ({
-        primary: "#1e293b",
-        secondary: "#f1f5f9",
-      }),
+      id: "default" as ColorTheme,
+      name: t("settings.theme.default"),
+      description: t("settings.theme.defaultDesc"),
     },
     {
-      id: "emerald",
-      name: "翡翠绿",
-      description: "清新自然，护眼舒适",
-      getPreview: () => ({
-        primary: "#059669",
-        secondary: "#ecfdf5",
-      }),
+      id: "emerald" as ColorTheme,
+      name: t("settings.theme.emerald"),
+      description: t("settings.theme.emeraldDesc"),
     },
     {
-      id: "cyan",
-      name: "天空青",
-      description: "清爽明亮，现代科技",
-      getPreview: () => ({
-        primary: "#0891b2",
-        secondary: "#ecfeff",
-      }),
+      id: "cyan" as ColorTheme,
+      name: t("settings.theme.cyan"),
+      description: t("settings.theme.cyanDesc"),
     },
-  ];
+  ], [t, systemAccentColor]);
+
+  const windowEffects = useMemo(() => [
+    { value: "none" as WindowEffect, label: t("settings.theme.effectNone"), desc: t("settings.theme.effectNoneDesc") },
+    { value: "mica" as WindowEffect, label: t("settings.theme.effectMica"), desc: t("settings.theme.effectMicaDesc") },
+    { value: "acrylic" as WindowEffect, label: t("settings.theme.effectAcrylic"), desc: t("settings.theme.effectAcrylicDesc") },
+    { value: "tabbed" as WindowEffect, label: t("settings.theme.effectTabbed"), desc: t("settings.theme.effectTabbedDesc") },
+  ], [t]);
+
+  const fontLabels = useMemo(() => ({
+    defaultFont: t("settings.theme.fontDefault"),
+    fontSize: t("settings.theme.fontSize"),
+    ui: t("settings.theme.fontUI"),
+    card: t("settings.theme.fontCard"),
+    preview: t("settings.theme.fontPreview"),
+  }), [t]);
 
   const activeDarkModeIndex = Math.max(
     0,
@@ -132,14 +175,15 @@ export function ThemeTab() {
   );
 
   return (
-    <div className="space-y-4">
-      <div className="rounded-lg border bg-card p-4">
-        <h3 className="text-sm font-medium mb-3">外观主题</h3>
-        <p className="text-xs text-muted-foreground mb-4">选择应用的配色方案</p>
+    <div className="space-y-3">
+      <SettingsCard>
+        <SettingsCardHeader
+          title={t("settings.theme.colorTitle")}
+          description={t("settings.theme.colorDesc")}
+        />
 
         <div className="space-y-2">
           {themes.map((theme) => {
-            const preview = theme.getPreview();
             const Icon = theme.icon;
             const isActive = colorTheme === theme.id;
             return (
@@ -147,24 +191,14 @@ export function ThemeTab() {
                 key={theme.id}
                 onClick={() => setColorTheme(theme.id)}
                 className={`
-                  w-full flex items-center gap-3 p-3 rounded-md border transition-all duration-200
+                  w-full flex items-center gap-3 p-3 rounded-md border transition-surface
                   ${isActive
-                    ? "border-primary bg-primary/5"
+                    ? "border-primary bg-primary-faint"
                     : "border-transparent hover:bg-accent"
                   }
                 `}
               >
-                {/* Color Preview */}
-                <div className="flex gap-1.5 shrink-0">
-                  <div
-                    className="w-8 h-8 rounded-md shadow-sm"
-                    style={{ backgroundColor: preview.primary }}
-                  />
-                  <div
-                    className="w-8 h-8 rounded-md border shadow-sm"
-                    style={{ backgroundColor: preview.secondary }}
-                  />
-                </div>
+                <ThemeColorSwatch themeId={theme.id} systemAccent={systemAccentColor} />
 
                 {/* Theme Info */}
                 <div className="flex-1 text-left">
@@ -175,7 +209,7 @@ export function ThemeTab() {
                       <Checkmark16Filled className="w-3.5 h-3.5 text-primary" />
                     )}
                   </div>
-                  <span className="text-[11px] text-muted-foreground">
+                  <span className="text-caption text-muted-foreground">
                     {theme.description}
                   </span>
                 </div>
@@ -183,21 +217,23 @@ export function ThemeTab() {
             );
           })}
         </div>
-      </div>
+      </SettingsCard>
 
       {/* Dark Mode */}
-      <div className="rounded-lg border bg-card p-4">
-        <h3 className="text-sm font-medium mb-3">深色模式</h3>
-        <p className="text-xs text-muted-foreground mb-4">控制应用的明暗外观</p>
+      <SettingsCard>
+        <SettingsCardHeader
+          title={t("settings.theme.darkModeTitle")}
+          description={t("settings.theme.darkModeDesc")}
+        />
         <div
           role="radiogroup"
-          aria-label="深色模式"
-          className="relative rounded-lg border bg-muted/40 p-1"
+          aria-label={t("settings.theme.darkModeAria")}
+          className="relative rounded-md border bg-muted-surface-subtle p-1"
         >
           <div className="relative grid grid-cols-3">
             <div
               aria-hidden
-              className="absolute inset-y-0 left-0 w-1/3 rounded-md bg-primary shadow-sm will-change-transform transition-transform duration-200 ease-out"
+              className="absolute inset-y-0 left-0 w-1/3 rounded-md bg-primary elevation-control will-change-transform transition-transform duration-200 ease-out"
               style={{ transform: `translateX(${activeDarkModeIndex * 100}%)` }}
             />
             {DARK_MODE_OPTIONS.map((opt) => {
@@ -209,28 +245,28 @@ export function ThemeTab() {
                   role="radio"
                   aria-checked={isActive}
                   onClick={() => setDarkMode(opt.value)}
-                  className={`relative z-1 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                  className={`relative z-1 rounded-md px-2.5 py-1.5 text-xs font-medium transition-surface ${
                     isActive
                       ? "text-primary-foreground"
                       : "text-foreground/80 hover:text-foreground"
                   }`}
                 >
-                  {opt.label}
+                  {t(opt.labelKey)}
                 </button>
               );
             })}
           </div>
         </div>
-      </div>
+      </SettingsCard>
 
       {/* Sharp Corners */}
-      <div className="rounded-lg border bg-card p-4">
-        <h3 className="text-sm font-medium mb-3">圆角</h3>
+      <SettingsCard>
+        <SettingsCardHeader title={t("settings.theme.cornersTitle")} />
         <div className="flex items-center justify-between">
           <div className="space-y-0.5">
-            <Label className="text-xs">直角模式</Label>
+            <Label className="text-xs">{t("settings.theme.sharpCorners")}</Label>
             <p className="text-xs text-muted-foreground">
-              使用直角样式，类似 Windows 10 风格
+              {t("settings.theme.sharpCornersDesc")}
             </p>
           </div>
           <Switch
@@ -238,27 +274,22 @@ export function ThemeTab() {
             onCheckedChange={setSharpCorners}
           />
         </div>
-      </div>
+      </SettingsCard>
 
       {/* Window Effect */}
-      <div className="rounded-lg border bg-card p-4">
-        <h3 className="text-sm font-medium mb-3">窗口特效</h3>
-        <p className="text-xs text-muted-foreground mb-4">
-          毛玻璃背景效果（需要 Windows 11）
-        </p>
+      <SettingsCard>
+        <SettingsCardHeader
+          title={t("settings.theme.windowEffectTitle")}
+          description={t("settings.theme.windowEffectDesc")}
+        />
         <div className="grid grid-cols-2 gap-2">
-          {([
-            { value: "none" as WindowEffect, label: "无", desc: "默认不透明背景" },
-            { value: "mica" as WindowEffect, label: "Mica", desc: "柔和半透明材质" },
-            { value: "acrylic" as WindowEffect, label: "Acrylic", desc: "模糊透明毛玻璃" },
-            { value: "tabbed" as WindowEffect, label: "Tabbed", desc: "Mica 变体，更深色调" },
-          ]).map((opt) => (
+          {windowEffects.map((opt) => (
             <button
               key={opt.value}
               onClick={() => setWindowEffect(opt.value)}
-              className={`flex flex-col items-start p-3 rounded-md border transition-all duration-200 text-left ${
+              className={`flex flex-col items-start p-3 rounded-md border transition-surface text-left ${
                 windowEffect === opt.value
-                  ? "border-primary bg-primary/5"
+                  ? "border-primary bg-primary-faint"
                   : "border-transparent hover:bg-accent"
               }`}
             >
@@ -268,35 +299,36 @@ export function ThemeTab() {
                   <Checkmark16Filled className="w-3.5 h-3.5 text-primary" />
                 )}
               </div>
-              <span className="text-[11px] text-muted-foreground mt-0.5">
+              <span className="text-caption text-muted-foreground mt-0.5">
                 {opt.desc}
               </span>
             </button>
           ))}
         </div>
-      </div>
+      </SettingsCard>
       {/* Font Settings */}
-      <div className="rounded-lg border bg-card p-4 space-y-5">
-        <div className="flex items-start justify-between">
-          <div>
-            <h3 className="text-sm font-medium mb-1">字体设置</h3>
-            <p className="text-xs text-muted-foreground">分别设置界面、卡片内容和悬浮预览的字体</p>
-          </div>
-          <button
-            type="button"
-            className="text-xs text-muted-foreground hover:text-foreground transition-colors shrink-0"
-            onClick={resetFontSettings}
-          >
-            重置
-          </button>
-        </div>
+      <SettingsCard className="space-y-5">
+        <SettingsCardHeader
+          className="mb-0"
+          title={t("settings.theme.fontTitle")}
+          description={t("settings.theme.fontDesc")}
+          action={
+            <button
+              type="button"
+              className="text-xs text-muted-foreground hover:text-foreground transition-surface shrink-0"
+              onClick={resetFontSettings}
+            >
+              {t("settings.theme.fontReset")}
+            </button>
+          }
+        />
 
-        <FontSettingGroup label="界面字体" fonts={systemFonts} font={customFont} onFontChange={setCustomFont} fontSize={uiFontSize} onFontSizeChange={setUIFontSize} min={12} max={18} />
+        <FontSettingGroup label={fontLabels.ui} fonts={systemFonts} font={customFont} onFontChange={setCustomFont} fontSize={uiFontSize} onFontSizeChange={setUIFontSize} min={12} max={18} defaultFontLabel={fontLabels.defaultFont} fontSizeLabel={fontLabels.fontSize} />
         <hr className="border-border" />
-        <FontSettingGroup label="卡片内容字体" fonts={systemFonts} font={cardFont} onFontChange={setCardFont} fontSize={cardFontSize} onFontSizeChange={setCardFontSize} min={12} max={18} />
+        <FontSettingGroup label={fontLabels.card} fonts={systemFonts} font={cardFont} onFontChange={setCardFont} fontSize={cardFontSize} onFontSizeChange={setCardFontSize} min={12} max={18} defaultFontLabel={fontLabels.defaultFont} fontSizeLabel={fontLabels.fontSize} />
         <hr className="border-border" />
-        <FontSettingGroup label="悬浮预览字体" fonts={systemFonts} font={previewFont} onFontChange={setPreviewFont} fontSize={previewFontSize} onFontSizeChange={setPreviewFontSize} min={11} max={18} />
-      </div>
+        <FontSettingGroup label={fontLabels.preview} fonts={systemFonts} font={previewFont} onFontChange={setPreviewFont} fontSize={previewFontSize} onFontSizeChange={setPreviewFontSize} min={11} max={18} defaultFontLabel={fontLabels.defaultFont} fontSizeLabel={fontLabels.fontSize} />
+      </SettingsCard>
     </div>
   );
 }

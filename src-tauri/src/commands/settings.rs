@@ -5,7 +5,48 @@ use tauri::State;
 
 use super::AppState;
 
+/// 当位置相关设置变更时，同步更新 PositionCache
+fn update_position_cache(state: &Arc<AppState>, key: &str, value: &str) {
+    let mut cache = state.position_cache.lock();
+    match key {
+        "position_mode" => {
+            cache.position_mode = crate::positioning::PositionMode::from_str(value);
+        }
+        "follow_cursor" => {
+            // 仅在 position_mode 未显式设置时生效（兼容旧逻辑）
+            // 不覆盖 position_mode，因为 from_str 已处理 follow_cursor 映射
+        }
+        "persist_window_size" => {
+            cache.persist_window_size = value != "false";
+        }
+        "window_width" => {
+            cache.window_width = value.parse().ok();
+        }
+        "window_height" => {
+            cache.window_height = value.parse().ok();
+        }
+        "window_x" => {
+            cache.window_x = value.parse().ok();
+        }
+        "window_y" => {
+            cache.window_y = value.parse().ok();
+        }
+        _ => (), // 非位置相关 key，不更新缓存
+    }
+}
+
 // ============ 设置命令 ============
+
+/// 批量获取指定 key 的设置值（减少多次 IPC 往返）
+#[tauri::command]
+pub async fn get_settings_batch(
+    state: State<'_, Arc<AppState>>,
+    keys: Vec<String>,
+) -> Result<HashMap<String, String>, String> {
+    let repo = SettingsRepository::new(&state.db);
+    let key_refs: Vec<&str> = keys.iter().map(std::string::String::as_str).collect();
+    repo.get_multiple(&key_refs).map_err(|e| e.to_string())
+}
 
 /// 获取设置值
 #[tauri::command]
@@ -25,7 +66,41 @@ pub async fn set_setting(
     value: String,
 ) -> Result<(), String> {
     let repo = SettingsRepository::new(&state.db);
-    repo.set(&key, &value).map_err(|e| e.to_string())
+    repo.set(&key, &value).map_err(|e| e.to_string())?;
+    update_position_cache(&state, &key, &value);
+    if matches!(
+        key.as_str(),
+        "app_filter_enabled" | "app_filter_list" | "app_filter_mode" | "max_image_size_kb"
+    ) {
+        state.monitor.refresh_clip_change_settings();
+    }
+    Ok(())
+}
+
+/// 显示或隐藏系统托盘图标，并持久化设置
+#[tauri::command]
+pub async fn set_tray_icon_visibility(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    visible: bool,
+) -> Result<(), String> {
+    crate::tray::set_tray_visibility(&app, visible)?;
+    let repo = SettingsRepository::new(&state.db);
+    repo.set("tray_icon_visible", if visible { "true" } else { "false" })
+        .map_err(|e| e.to_string())
+}
+
+/// 更新托盘菜单语言（前端语言切换时调用）
+#[tauri::command]
+pub async fn update_tray_language(app: tauri::AppHandle, locale: String) -> Result<(), String> {
+    crate::tray::update_tray_language(&app, &locale);
+    Ok(())
+}
+
+/// 取走托盘触发的「待打开更新对话框」标记
+#[tauri::command]
+pub fn take_pending_update_dialog() -> bool {
+    crate::tray::take_pending_update_dialog()
 }
 
 /// 获取所有设置
@@ -114,11 +189,41 @@ pub async fn open_data_folder() -> Result<(), String> {
 
 // ============ 数据清理命令 ============
 
+/// 仅清理图片与文件缓存（保留全部文本/HTML/RTF/链接及所有置顶/收藏条目），并回收孤儿缓存文件
+#[tauri::command]
+pub async fn clear_media_history(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<i64, String> {
+    use crate::database::ClipboardRepository;
+    use tauri::Emitter;
+    use tracing::info;
+
+    let repo = ClipboardRepository::new(&state.db);
+    let (deleted, image_paths, file_payloads) = repo
+        .clear_clearable_media_all_groups()
+        .map_err(|e| e.to_string())?;
+    crate::clipboard::cleanup_deleted_assets(&image_paths, &file_payloads);
+
+    let data_dir = crate::config::AppConfig::load().get_data_dir();
+    let (orphan_imgs, orphan_staged) =
+        crate::clipboard::cleanup_orphan_assets(&state.db, &data_dir);
+    state.db.vacuum().ok();
+
+    let _ = app.emit("clipboard-updated", 0i64);
+    info!(
+        deleted_items = deleted,
+        orphan_imgs, orphan_staged, "Cleared media/file cache while preserving text history"
+    );
+    Ok(deleted)
+}
+
 /// 重置所有设置为默认值（保留剪贴板数据）
 #[tauri::command]
 pub async fn reset_settings(state: State<'_, Arc<AppState>>) -> Result<(), String> {
     let repo = SettingsRepository::new(&state.db);
     repo.clear_all().map_err(|e| e.to_string())?;
+    state.monitor.refresh_clip_change_settings();
     tracing::info!("All settings reset to defaults");
     Ok(())
 }
@@ -133,8 +238,9 @@ pub async fn reset_all_data(state: State<'_, Arc<AppState>>) -> Result<(), Strin
     // 清空剪贴板数据
     let clipboard_repo = ClipboardRepository::new(&state.db);
     let image_paths = clipboard_repo.get_all_image_paths().unwrap_or_default();
+    let file_payloads = clipboard_repo.get_all_file_payloads().unwrap_or_default();
     clipboard_repo.clear_all().map_err(|e| e.to_string())?;
-    crate::clipboard::cleanup_image_files(&image_paths);
+    crate::clipboard::cleanup_deleted_assets(&image_paths, &file_payloads);
 
     // 清空自定义分组
     let group_repo = GroupRepository::new(&state.db);
@@ -147,7 +253,7 @@ pub async fn reset_all_data(state: State<'_, Arc<AppState>>) -> Result<(), Strin
     // 删除图片/图标目录（清理残留文件）
     let config = crate::config::AppConfig::load();
     let data_dir = config.get_data_dir();
-    for dir_name in &["images", "icons"] {
+    for dir_name in &["images", "icons", "staged"] {
         let dir = data_dir.join(dir_name);
         if dir.exists() {
             let _ = fs::remove_dir_all(&dir);
@@ -244,7 +350,7 @@ pub async fn get_running_apps(
                 }
 
                 let mut pid: u32 = 0;
-                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                GetWindowThreadProcessId(hwnd, Some(&raw mut pid));
                 if pid == 0 || pid == ctx.self_pid {
                     return BOOL(1);
                 }
@@ -269,7 +375,7 @@ pub async fn get_running_apps(
                         handle,
                         PROCESS_NAME_FORMAT(0),
                         windows::core::PWSTR::from_raw(buf.as_mut_ptr()),
-                        &mut size,
+                        &raw mut size,
                     )
                     .is_ok()
                         && size > 0
@@ -291,12 +397,11 @@ pub async fn get_running_apps(
         };
 
         unsafe {
-            let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
+            let _ = EnumWindows(Some(enum_proc), LPARAM(&raw mut ctx as isize));
         }
 
         // 去重（按进程名）并提取图标
-        ctx.apps
-            .sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+        ctx.apps.sort_by_key(|a| a.1.to_lowercase());
         ctx.apps
             .dedup_by(|a, b| a.1.to_lowercase() == b.1.to_lowercase());
 
@@ -321,11 +426,6 @@ pub async fn get_running_apps(
             .collect();
 
         Ok(result)
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        Ok(Vec::new())
     }
 }
 
@@ -382,9 +482,9 @@ fn read_accent_color_from_registry() -> Option<String> {
         .ok()?;
     let color_value: u32 = accent_key.get_value("AccentColorMenu").ok()?;
     // ABGR 格式解析
-    let r = (color_value & 0xFF) as f64;
-    let g = ((color_value >> 8) & 0xFF) as f64;
-    let b = ((color_value >> 16) & 0xFF) as f64;
+    let r = f64::from(color_value & 0xFF);
+    let g = f64::from((color_value >> 8) & 0xFF);
+    let b = f64::from((color_value >> 16) & 0xFF);
     Some(rgb_to_hsl_string(r, g, b))
 }
 
@@ -419,9 +519,15 @@ pub fn start_accent_color_watcher(app_handle: tauri::AppHandle) {
                         if slice == windows::core::w!("ImmersiveColorSet").as_wide()
                             && let Some(handle) = WATCHER_APP_HANDLE.get()
                         {
-                            use tauri::Emitter;
+                            let app = handle.lock().clone();
                             let color = read_accent_color_from_registry();
-                            let _ = handle.lock().emit("system-accent-color-changed", color);
+                            let _ = crate::main_thread::run_on_ui_thread(&app, {
+                                let app = app.clone();
+                                move || {
+                                    use tauri::Emitter;
+                                    let _ = app.emit("system-accent-color-changed", color);
+                                }
+                            });
                         }
                     }
                 }
@@ -436,7 +542,7 @@ pub fn start_accent_color_watcher(app_handle: tauri::AppHandle) {
                 lpszClassName: class_name,
                 ..Default::default()
             };
-            RegisterClassW(&wc);
+            RegisterClassW(&raw const wc);
 
             // 创建隐藏顶级窗口接收广播消息
             // 不能用 HWND_MESSAGE，纯消息窗口无法收 WM_SETTINGCHANGE
@@ -457,9 +563,9 @@ pub fn start_accent_color_watcher(app_handle: tauri::AppHandle) {
 
             // 消息循环
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+            while GetMessageW(&raw mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&raw const msg);
+                DispatchMessageW(&raw const msg);
             }
         }
     });
@@ -483,11 +589,11 @@ pub async fn get_system_accent_color() -> Result<Option<String>, String> {
             let mut colorization: u32 = 0;
             let mut opaque_blend: BOOL = BOOL::from(false);
 
-            if DwmGetColorizationColor(&mut colorization, &mut opaque_blend).is_ok() {
-                let a = ((colorization >> 24) & 0xFF) as f64;
-                let r = ((colorization >> 16) & 0xFF) as f64;
-                let g = ((colorization >> 8) & 0xFF) as f64;
-                let b = (colorization & 0xFF) as f64;
+            if DwmGetColorizationColor(&raw mut colorization, &raw mut opaque_blend).is_ok() {
+                let a = f64::from((colorization >> 24) & 0xFF);
+                let r = f64::from((colorization >> 16) & 0xFF);
+                let g = f64::from((colorization >> 8) & 0xFF);
+                let b = f64::from(colorization & 0xFF);
 
                 if a > 10.0 {
                     return Ok(Some(rgb_to_hsl_string(r, g, b)));
@@ -495,11 +601,6 @@ pub async fn get_system_accent_color() -> Result<Option<String>, String> {
             }
         }
 
-        Ok(None)
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
         Ok(None)
     }
 }
@@ -551,9 +652,9 @@ pub fn get_system_fonts() -> Vec<String> {
 
             EnumFontFamiliesExW(
                 hdc,
-                &logfont,
+                &raw const logfont,
                 Some(callback),
-                LPARAM(&mut font_names as *mut _ as isize),
+                LPARAM(&raw mut font_names as isize),
                 0,
             );
 
@@ -561,10 +662,5 @@ pub fn get_system_fonts() -> Vec<String> {
         }
 
         font_names.into_iter().collect()
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        Vec::new()
     }
 }

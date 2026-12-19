@@ -1,70 +1,17 @@
 use crate::database::{ClipboardItem, ClipboardRepository};
+use clipboard_rs::Clipboard as ClipboardTrait;
 use std::sync::Arc;
 use tauri::State;
 use tracing::{debug, info};
 
 use super::{AppState, hide_main_window_if_not_pinned, with_paused_monitor};
 
-/// 将 ClipboardItem 内容写入系统剪贴板
+/// 将 ClipboardItem 内容写入系统剪贴板（保留 HTML/RTF 等格式）
 pub(super) fn set_clipboard_content(
     item: &ClipboardItem,
-    clipboard: &mut arboard::Clipboard,
+    clipboard: &mut clipboard_rs::ClipboardContext,
 ) -> Result<(), String> {
-    match item.content_type.as_str() {
-        "text" | "html" | "rtf" => {
-            if let Some(ref text) = item.text_content {
-                clipboard
-                    .set_text(text.clone())
-                    .map_err(|e| format!("Failed to set clipboard text: {}", e))?;
-            }
-        }
-        "image" => {
-            if let Some(ref path) = item.image_path {
-                set_clipboard_image(path)?;
-            }
-        }
-        "files" => {
-            if let Some(ref paths_json) = item.file_paths {
-                let paths: Vec<String> = serde_json::from_str(paths_json)
-                    .map_err(|e| format!("Failed to parse file paths: {}", e))?;
-                set_clipboard_files(&paths)?;
-            }
-        }
-        _ => {
-            return Err("Unsupported content type".to_string());
-        }
-    }
-    Ok(())
-}
-
-/// 使用 clipboard-rs 将图片写入剪贴板（内部处理解码与平台转换）
-fn set_clipboard_image(path: &str) -> Result<(), String> {
-    use clipboard_rs::common::RustImage;
-    use clipboard_rs::{Clipboard, ClipboardContext, RustImageData};
-
-    let image = RustImageData::from_path(path)
-        .map_err(|e| format!("Failed to load image from path: {}", e))?;
-
-    let ctx = ClipboardContext::new()
-        .map_err(|e| format!("Failed to create clipboard context: {}", e))?;
-
-    ctx.set_image(image)
-        .map_err(|e| format!("Failed to set clipboard image: {}", e))?;
-
-    Ok(())
-}
-
-/// 使用 clipboard-rs 将文件列表写入剪贴板
-fn set_clipboard_files(paths: &[String]) -> Result<(), String> {
-    use clipboard_rs::{Clipboard, ClipboardContext};
-
-    let ctx = ClipboardContext::new()
-        .map_err(|e| format!("Failed to create clipboard context: {}", e))?;
-
-    ctx.set_files(paths.to_vec())
-        .map_err(|e| format!("Failed to set clipboard files: {}", e))?;
-
-    Ok(())
+    crate::clipboard::format_write::write_item_to_clipboard(item, clipboard)
 }
 
 /// 提取以 keyword 首次出现为中心的上下文片段（`...前缀 关键词 后缀...`）。
@@ -81,11 +28,9 @@ fn extract_keyword_context(text: &str, keyword: &str, max_len: usize) -> String 
             let kw_char_len = keyword_lower.chars().count();
             let be = ci
                 .nth(kw_char_len.saturating_sub(1))
-                .map(|(b, _)| b)
-                .unwrap_or(text.len());
+                .map_or(text.len(), |(b, _)| b);
             text.get(bs..be)
-                .map(|s| s.to_lowercase() == keyword_lower)
-                .unwrap_or(false)
+                .is_some_and(|s| s.to_lowercase() == keyword_lower)
         } else {
             false
         };
@@ -99,11 +44,8 @@ fn extract_keyword_context(text: &str, keyword: &str, max_len: usize) -> String 
     };
 
     let keyword_char_len = keyword_lower.chars().count();
-    let keyword_char_pos = match keyword_char_pos {
-        Some(pos) => pos,
-        None => {
-            return text.chars().take(max_len).collect();
-        }
+    let Some(keyword_char_pos) = keyword_char_pos else {
+        return text.chars().take(max_len).collect();
     };
 
     build_context_snippet(text, keyword_char_pos, keyword_char_len, max_len)
@@ -169,17 +111,17 @@ fn build_context_snippet(
     result
 }
 
-/// 使用 Windows SendInput API 模拟 Ctrl+V 粘贴。
-/// 先释放用户可能按住的所有修饰键（Alt/Shift/Win），再发送纯净的 Ctrl+V。
+/// 使用 Windows SendInput API 模拟 Ctrl+组合键。
+/// 先释放用户可能按住的所有修饰键（Alt/Shift/Win），再发送纯净的组合键。
 #[cfg(target_os = "windows")]
-pub fn simulate_paste() -> Result<(), String> {
+fn simulate_ctrl_combo(key_vk: u16, action: &str) -> Result<(), String> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, INPUT, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-        SendInput, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_V,
+        SendInput, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
 
     fn is_key_pressed(vk: u16) -> bool {
-        unsafe { GetAsyncKeyState(vk as i32) < 0 }
+        unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
     }
 
     fn send_key(vk: u16, up: bool) {
@@ -221,10 +163,7 @@ pub fn simulate_paste() -> Result<(), String> {
         let mut buf = [0u16; 256];
         let len = unsafe { GetWindowTextW(fg, &mut buf) } as usize;
         let title = String::from_utf16_lossy(&buf[..len]);
-        info!(
-            "simulate_paste: foreground hwnd={:?} title=\"{}\"",
-            fg.0, title
-        );
+        info!("{action}: foreground hwnd={:?} title=\"{title}\"", fg.0);
     }
 
     release_if_held(VK_MENU.0);
@@ -236,9 +175,9 @@ pub fn simulate_paste() -> Result<(), String> {
     if !user_ctrl {
         send_key(VK_CONTROL.0, false);
     }
-    send_key(VK_V.0, false);
+    send_key(key_vk, false);
     std::thread::sleep(std::time::Duration::from_millis(8));
-    send_key(VK_V.0, true);
+    send_key(key_vk, true);
     if !user_ctrl {
         send_key(VK_CONTROL.0, true);
     }
@@ -246,47 +185,19 @@ pub fn simulate_paste() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
+/// 使用 Windows SendInput API 模拟 Ctrl+V 粘贴。
+/// 先释放用户可能按住的所有修饰键（Alt/Shift/Win），再发送纯净的 Ctrl+V。
+#[cfg(target_os = "windows")]
 pub fn simulate_paste() -> Result<(), String> {
-    use enigo::{Direction, Enigo, Key, Keyboard, Settings};
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_V;
+    simulate_ctrl_combo(VK_V.0, "simulate_paste")
+}
 
-    let mut enigo = Enigo::new(&Settings::default())
-        .map_err(|e| format!("Failed to create keyboard simulator: {}", e))?;
-
-    for m in [Key::Alt, Key::Shift, Key::Meta, Key::Control] {
-        let _ = enigo.key(m, Direction::Release);
-    }
-
-    #[cfg(target_os = "macos")]
-    let modifier = Key::Meta;
-    #[cfg(not(target_os = "macos"))]
-    let modifier = Key::Control;
-
-    enigo
-        .key(modifier, Direction::Press)
-        .map_err(|e| format!("Failed to press modifier: {}", e))?;
-
-    let click_result = enigo
-        .key(Key::Unicode('v'), Direction::Click)
-        .map_err(|e| format!("Failed to press V: {}", e));
-
-    let release_result = enigo
-        .key(modifier, Direction::Release)
-        .map_err(|e| format!("Failed to release modifier: {}", e));
-
-    if let Err(click_error) = click_result {
-        if let Err(release_error) = release_result {
-            return Err(format!(
-                "{}; additionally failed to release modifier: {}",
-                click_error, release_error
-            ));
-        }
-        return Err(click_error);
-    }
-
-    release_result?;
-
-    Ok(())
+/// 使用 Windows SendInput API 模拟 Ctrl+C 复制选中文字。
+#[cfg(target_os = "windows")]
+pub fn simulate_copy() -> Result<(), String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_C;
+    simulate_ctrl_combo(VK_C.0, "simulate_copy")
 }
 
 /// 获取剪贴板条目（支持可选过滤）
@@ -323,8 +234,7 @@ pub async fn get_clipboard_items(
                 let preview_has_match = item
                     .preview
                     .as_ref()
-                    .map(|p| p.to_lowercase().contains(&keyword_lower))
-                    .unwrap_or(false);
+                    .is_some_and(|p| p.to_lowercase().contains(&keyword_lower));
                 if !preview_has_match {
                     item.preview = Some(extract_keyword_context(text, keyword, 200));
                 }
@@ -432,9 +342,11 @@ pub async fn delete_clipboard_item(state: State<'_, Arc<AppState>>, id: i64) -> 
 
     if let Ok(Some(item)) = repo.get_by_id(id) {
         repo.delete(id).map_err(|e| e.to_string())?;
-        if let Some(ref image_path) = item.image_path {
-            crate::clipboard::cleanup_image_files(std::slice::from_ref(image_path));
-        }
+        let payloads: Vec<String> = item.file_payload.map(|p| vec![p]).unwrap_or_default();
+        crate::clipboard::cleanup_deleted_assets(
+            &item.image_path.map(|p| vec![p]).unwrap_or_default(),
+            &payloads,
+        );
         debug!(
             "Deleted clipboard item: id={}, type={}",
             id, item.content_type
@@ -454,10 +366,9 @@ pub async fn batch_delete_clipboard_items(
     ids: Vec<i64>,
 ) -> Result<i64, String> {
     let repo = ClipboardRepository::new(&state.db);
-    let (deleted, image_paths) = repo.batch_delete(&ids).map_err(|e| e.to_string())?;
-    if !image_paths.is_empty() {
-        crate::clipboard::cleanup_image_files(&image_paths);
-    }
+    let (deleted, image_paths, file_payloads) =
+        repo.batch_delete(&ids).map_err(|e| e.to_string())?;
+    crate::clipboard::cleanup_deleted_assets(&image_paths, &file_payloads);
     debug!("Batch deleted {} clipboard items", deleted);
     Ok(deleted)
 }
@@ -469,13 +380,15 @@ pub async fn clear_all_history(state: State<'_, Arc<AppState>>) -> Result<i64, S
 
     let repo = ClipboardRepository::new(&state.db);
     let image_paths = repo.get_all_image_paths().unwrap_or_default();
+    let file_payloads = repo.get_all_file_payloads().unwrap_or_default();
     let deleted = repo.clear_all().map_err(|e| e.to_string())?;
-    let deleted_files = crate::clipboard::cleanup_image_files(&image_paths);
+    crate::clipboard::cleanup_deleted_assets(&image_paths, &file_payloads);
     state.db.vacuum().ok();
 
     info!(
-        "Cleared all {} clipboard items and {} image files",
-        deleted, deleted_files
+        "Cleared all {} clipboard items ({} image files)",
+        deleted,
+        image_paths.len()
     );
     Ok(deleted)
 }
@@ -493,14 +406,20 @@ pub async fn clear_history(
     let image_paths = repo
         .get_clearable_image_paths(group_id, content_type.as_deref())
         .unwrap_or_default();
+    let file_payloads = repo
+        .get_clearable_file_payloads(group_id, content_type.as_deref())
+        .unwrap_or_default();
     let deleted = repo
         .clear_history(group_id, content_type.as_deref())
         .map_err(|e| e.to_string())?;
-    let deleted_files = crate::clipboard::cleanup_image_files(&image_paths);
+    crate::clipboard::cleanup_deleted_assets(&image_paths, &file_payloads);
 
     info!(
-        "Cleared {} clipboard items and {} image files (group: {:?}, content_type: {:?})",
-        deleted, deleted_files, group_id, content_type
+        "Cleared {} clipboard items ({} image files) (group: {:?}, content_type: {:?})",
+        deleted,
+        image_paths.len(),
+        group_id,
+        content_type
     );
     Ok(deleted)
 }
@@ -529,8 +448,17 @@ pub async fn update_text_content(
         debug!("Deleted empty item {}", id);
         Ok(true)
     } else {
-        repo.update_text_content(id, &new_text)
-            .map_err(|e| e.to_string())?;
+        if let Ok(Some(item)) = repo.get_by_id(id) {
+            let payloads: Vec<String> = item.file_payload.map(|p| vec![p]).unwrap_or_default();
+            repo.update_text_content(id, &new_text)
+                .map_err(|e| e.to_string())?;
+            if !payloads.is_empty() {
+                crate::clipboard::cleanup_deleted_assets(&[], &payloads);
+            }
+        } else {
+            repo.update_text_content(id, &new_text)
+                .map_err(|e| e.to_string())?;
+        }
         debug!("Updated text content for item {}", id);
         Ok(false)
     }
@@ -545,13 +473,17 @@ pub async fn copy_to_clipboard(state: State<'_, Arc<AppState>>, id: i64) -> Resu
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Item not found".to_string())?;
 
-    with_paused_monitor(&state, || {
-        let mut clipboard =
-            arboard::Clipboard::new().map_err(|e| format!("Failed to access clipboard: {}", e))?;
+    let result = with_paused_monitor(&state, || {
+        let mut clipboard = clipboard_rs::ClipboardContext::new()
+            .map_err(|e| format!("Failed to access clipboard: {e}"))?;
         set_clipboard_content(&item, &mut clipboard)?;
         debug!("Copied item {} to clipboard", id);
         Ok(())
-    })
+    });
+    if let Err(ref e) = result {
+        tracing::warn!(id, error = %e, content_type = %item.content_type, "copy_to_clipboard failed");
+    }
+    result
 }
 
 /// 直接粘贴剪贴板条目（写入系统剪贴板 → 隐藏窗口 → 模拟 Ctrl+V）
@@ -587,12 +519,9 @@ pub async fn paste_content_as_plain(
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "Item not found".to_string())?;
 
-    let text = item
-        .text_content
-        .as_deref()
-        .ok_or_else(|| "Item has no text content".to_string())?;
+    let text = crate::clipboard::format_write::item_plain_text(&item)?;
 
-    paste_plain_text_to_active_window(&state, &app, text, close_window.unwrap_or(true))?;
+    paste_plain_text_to_active_window(&state, &app, &text, close_window.unwrap_or(true))?;
     debug!("Pasted item {} as plain text", id);
     Ok(())
 }
@@ -624,29 +553,30 @@ pub async fn merge_paste_content(
     let repo = ClipboardRepository::new(&state.db);
     let sep = separator.as_deref().unwrap_or("\n");
 
-    let mut texts: Vec<String> = Vec::new();
+    let mut items: Vec<ClipboardItem> = Vec::with_capacity(ids.len());
     for id in &ids {
         let item = repo
             .get_by_id(*id)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("Item {} not found", id))?;
-
-        // 提取文本内容：text_content > preview > file_paths
-        if let Some(text) = item.text_content.filter(|t| !t.is_empty()) {
-            texts.push(text);
-        } else if let Some(preview) = item.preview.filter(|p| !p.is_empty()) {
-            texts.push(preview);
-        }
+            .ok_or_else(|| format!("Item {id} not found"))?;
+        items.push(item);
     }
 
-    if texts.is_empty() {
-        return Err("选中的项目没有可合并的文本内容".to_string());
-    }
+    with_paused_monitor(&state, || {
+        let mut clipboard = clipboard_rs::ClipboardContext::new()
+            .map_err(|e| format!("Failed to access clipboard: {e}"))?;
+        crate::clipboard::merge_paste::merge_items_to_clipboard(&items, sep, &mut clipboard)?;
 
-    let merged = texts.join(sep);
-    paste_plain_text_to_active_window(&state, &app, &merged, true)?;
-    debug!("Merge pasted {} items ({} chars)", ids.len(), merged.len());
-    Ok(())
+        super::hide_preview_windows(&app);
+        hide_main_window_if_not_pinned(&app);
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        super::run_simulate_paste_with_sound(&app)?;
+        super::hide_preview_windows(&app);
+
+        debug!("Merge pasted {} items", items.len());
+        Ok(())
+    })
 }
 
 /// 粘贴快速槽位（1-9）对应条目到活动窗口。
@@ -664,7 +594,7 @@ pub fn quick_paste_by_slot(
     let item = repo
         .get_by_position((slot - 1) as usize, active_group)
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("No clipboard item available for slot {}", slot))?;
+        .ok_or_else(|| format!("No clipboard item available for slot {slot}"))?;
 
     paste_item_to_active_window(state, app, &item, true)?;
     debug!("Quick pasted slot {} with item {}", slot, item.id);
@@ -686,7 +616,7 @@ pub fn quick_paste_favorite_by_slot(
     let item = repo
         .get_favorite_by_position((slot - 1) as usize, active_group)
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("收藏槽位 {} 没有可用的收藏条目", slot))?;
+        .ok_or_else(|| format!("收藏槽位 {slot} 没有可用的收藏条目"))?;
 
     paste_item_to_active_window(state, app, &item, true)?;
     debug!("Quick pasted favorite slot {} with item {}", slot, item.id);
@@ -702,8 +632,8 @@ fn paste_item_to_active_window(
 ) -> Result<(), String> {
     info!("paste_item: id={}, close_window={}", item.id, close_window);
     with_paused_monitor(state, || {
-        let mut clipboard =
-            arboard::Clipboard::new().map_err(|e| format!("Failed to access clipboard: {}", e))?;
+        let mut clipboard = clipboard_rs::ClipboardContext::new()
+            .map_err(|e| format!("Failed to access clipboard: {e}"))?;
         set_clipboard_content(item, &mut clipboard)?;
         debug!("paste_item: clipboard set ok");
 
@@ -715,7 +645,7 @@ fn paste_item_to_active_window(
         }
 
         std::thread::sleep(std::time::Duration::from_millis(50));
-        simulate_paste()?;
+        super::run_simulate_paste_with_sound(app)?;
 
         // 粘贴后再次隐藏预览窗口（防止竞态）
         super::hide_preview_windows(app);
@@ -738,11 +668,11 @@ fn paste_plain_text_to_active_window(
         close_window
     );
     with_paused_monitor(state, || {
-        let mut clipboard =
-            arboard::Clipboard::new().map_err(|e| format!("Failed to access clipboard: {}", e))?;
+        let clipboard = clipboard_rs::ClipboardContext::new()
+            .map_err(|e| format!("Failed to access clipboard: {e}"))?;
         clipboard
-            .set_text(text)
-            .map_err(|e| format!("Failed to set clipboard text: {}", e))?;
+            .set_text(text.to_string())
+            .map_err(|e| format!("Failed to set clipboard text: {e}"))?;
         debug!("paste_plain_text: clipboard set ok");
 
         // 粘贴时隐藏预览窗口
@@ -753,7 +683,7 @@ fn paste_plain_text_to_active_window(
         }
 
         std::thread::sleep(std::time::Duration::from_millis(50));
-        simulate_paste()?;
+        super::run_simulate_paste_with_sound(app)?;
 
         // 粘贴后再次隐藏预览窗口（防止竞态）
         super::hide_preview_windows(app);
@@ -761,4 +691,79 @@ fn paste_plain_text_to_active_window(
         debug!("paste_plain_text: simulate_paste ok");
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_keyword_context;
+
+    #[test]
+    fn keyword_at_start() {
+        let result = extract_keyword_context("hello world foo bar", "hello", 20);
+        assert!(result.contains("hello"), "result: {result}");
+    }
+
+    #[test]
+    fn keyword_in_middle() {
+        let result = extract_keyword_context("aaa bbb ccc ddd eee", "ccc", 15);
+        assert!(result.contains("ccc"), "result: {result}");
+    }
+
+    #[test]
+    fn keyword_at_end() {
+        let result = extract_keyword_context("foo bar baz qux", "qux", 15);
+        assert!(result.contains("qux"), "result: {result}");
+    }
+
+    #[test]
+    fn keyword_not_found_returns_prefix() {
+        let text = "abcdefghijklmnop";
+        let result = extract_keyword_context(text, "xyz", 5);
+        assert_eq!(result, text.chars().take(5).collect::<String>());
+    }
+
+    #[test]
+    fn case_insensitive() {
+        let result = extract_keyword_context("Hello World", "hello", 20);
+        assert!(result.contains("Hello"), "result: {result}");
+    }
+
+    #[test]
+    fn cjk_keyword() {
+        let result = extract_keyword_context("这是一段中文文本用于测试", "中文", 10);
+        assert!(result.contains("中文"), "result: {result}");
+    }
+
+    #[test]
+    fn cjk_text_with_emoji() {
+        let result = extract_keyword_context("测试 🎉 emoji 关键词搜索", "关键词", 15);
+        assert!(result.contains("关键词"), "result: {result}");
+    }
+
+    #[test]
+    fn empty_keyword_returns_prefix() {
+        let text = "hello world";
+        let result = extract_keyword_context(text, "", 5);
+        // 空关键词视为未找到，返回截断前缀（可能带省略号）
+        assert!(result.starts_with("hell"), "result: {result}");
+    }
+
+    #[test]
+    fn empty_text() {
+        let result = extract_keyword_context("", "keyword", 10);
+        assert_eq!(result, "");
+    }
+
+    #[test]
+    fn max_len_larger_than_text() {
+        let result = extract_keyword_context("short", "short", 100);
+        assert_eq!(result, "short");
+    }
+
+    #[test]
+    fn unicode_boundary_safety() {
+        // 多字节字符不应 panic
+        let result = extract_keyword_context("émoji 🎉 test", "🎉", 20);
+        assert!(result.contains("🎉"), "result: {result}");
+    }
 }

@@ -1,16 +1,16 @@
 {
   "version": "9.9.9-custom.1",
   "description": "An elegant Windows clipboard manager built with Tauri",
-  "homepage": "https://github.com/Y-ASLant/ElegantClipboard",
+  "homepage": "https://github.com/Jurision/ElegantClipboard",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/Y-ASLant/ElegantClipboard/releases/download/v9.9.9-custom.1/ElegantClipboard_9.9.9-custom.1_x64-setup.exe#/dl.7z",
-      "hash": "0019dfc4b32d63c1392aa264aed2253c1e0c2fb09216f8e2cc269bbfb8bb49b5"
+      "url": "https://github.com/Jurision/ElegantClipboard/releases/download/v9.9.9-custom.1/ElegantClipboard_9.9.9-custom.1_x64-setup.exe#/dl.7z",
+      "hash": "5b0baacfea5bafd224831f1fc113e885eb1b10c1e527a7bcd89b272926a473a1"
     },
     "arm64": {
-      "url": "https://github.com/Y-ASLant/ElegantClipboard/releases/download/v9.9.9-custom.1/ElegantClipboard_9.9.9-custom.1_arm64-setup.exe#/dl.7z",
-      "hash": "0019dfc4b32d63c1392aa264aed2253c1e0c2fb09216f8e2cc269bbfb8bb49b5"
+      "url": "https://github.com/Jurision/ElegantClipboard/releases/download/v9.9.9-custom.1/ElegantClipboard_9.9.9-custom.1_arm64-setup.exe#/dl.7z",
+      "hash": "28f1d3c919dc2265dba49f561e3efb580c653572b7418e646becb7cf67668b33"
     }
   },
   "pre_install": "Remove-Item \"$dir\\`$*\", \"$dir\\uninst*\" -Force -Recurse",
@@ -24,10 +24,10 @@
   "autoupdate": {
     "architecture": {
       "64bit": {
-        "url": "https://github.com/Y-ASLant/ElegantClipboard/releases/download/v$version/ElegantClipboard_$version_x64-setup.exe#/dl.7z"
+        "url": "https://github.com/Jurision/ElegantClipboard/releases/download/v$version/ElegantClipboard_$version_x64-setup.exe#/dl.7z"
       },
       "arm64": {
-        "url": "https://github.com/Y-ASLant/ElegantClipboard/releases/download/v$version/ElegantClipboard_$version_arm64-setup.exe#/dl.7z"
+        "url": "https://github.com/Jurision/ElegantClipboard/releases/download/v$version/ElegantClipboard_$version_arm64-setup.exe#/dl.7z"
       }
     }
   }

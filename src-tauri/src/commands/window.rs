@@ -9,98 +9,94 @@ pub(crate) fn save_window_size_if_enabled<R: tauri::Runtime>(
     window: &tauri::WebviewWindow<R>,
 ) {
     if let Some(state) = app.try_state::<std::sync::Arc<AppState>>() {
+        let mut cache = state.position_cache.lock();
         let settings_repo = database::SettingsRepository::new(&state.db);
         // 始终记录窗口位置，供「上一次位置」模式跨重启恢复
         match window.outer_position() {
             Ok(pos) => {
-                if let Err(e) = settings_repo.set("window_x", &pos.x.to_string()) {
+                let x_str = pos.x.to_string();
+                let y_str = pos.y.to_string();
+                if let Err(e) = settings_repo.set("window_x", &x_str) {
                     tracing::warn!("Failed to save window_x: {}", e);
                 }
-                if let Err(e) = settings_repo.set("window_y", &pos.y.to_string()) {
+                if let Err(e) = settings_repo.set("window_y", &y_str) {
                     tracing::warn!("Failed to save window_y: {}", e);
                 }
+                cache.window_x = Some(pos.x);
+                cache.window_y = Some(pos.y);
             }
             Err(e) => tracing::warn!("Failed to read window position: {}", e),
         }
 
-        let persist = settings_repo
-            .get("persist_window_size")
-            .ok()
-            .flatten()
-            .map(|v| v != "false")
-            .unwrap_or(true);
-        if persist
+        if cache.persist_window_size
             && let Ok(size) = window.inner_size()
             && let Ok(scale) = window.scale_factor()
         {
-            let w = (size.width as f64 / scale).round() as u32;
-            let h = (size.height as f64 / scale).round() as u32;
-            if let Err(e) = settings_repo.set("window_width", &w.to_string()) {
+            let w = (f64::from(size.width) / scale).round() as u32;
+            let h = (f64::from(size.height) / scale).round() as u32;
+            let w_str = w.to_string();
+            let h_str = h.to_string();
+            if let Err(e) = settings_repo.set("window_width", &w_str) {
                 tracing::warn!("Failed to save window_width: {}", e);
             }
-            if let Err(e) = settings_repo.set("window_height", &h.to_string()) {
+            if let Err(e) = settings_repo.set("window_height", &h_str) {
                 tracing::warn!("Failed to save window_height: {}", e);
             }
+            cache.window_width = Some(f64::from(w));
+            cache.window_height = Some(f64::from(h));
         }
     }
 }
 
 /// 保存主窗口当前几何信息（位置 + 可选尺寸）。
 pub(crate) fn save_main_window_placement<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    if crate::main_thread::is_main_thread() {
+        save_main_window_placement_inner(app);
+        return;
+    }
+    let app = app.clone();
+    if let Err(err) = crate::main_thread::run_on_ui_thread(&app.clone(), move || {
+        save_main_window_placement_inner(&app)
+    }) {
+        tracing::warn!("save_main_window_placement dispatch failed: {err}");
+    }
+}
+
+fn save_main_window_placement_inner<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     if let Some(window) = app.get_webview_window("main") {
         save_window_size_if_enabled(app, &window);
     }
 }
 
 fn position_main_window(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
-    let position_mode = app
-        .try_state::<std::sync::Arc<AppState>>()
-        .map(|state| {
-            let repo = database::SettingsRepository::new(&state.db);
-            let persist = repo
-                .get("persist_window_size")
-                .ok()
-                .flatten()
-                .map(|v| v != "false")
-                .unwrap_or(true);
-            if persist {
-                let w = repo.get_parsed::<f64>("window_width");
-                let h = repo.get_parsed::<f64>("window_height");
-                if let (Some(w), Some(h)) = (w, h) {
-                    let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize {
-                        width: w,
-                        height: h,
-                    }));
-                }
-            }
-            if let Some(mode_str) = repo.get("position_mode").ok().flatten() {
-                crate::positioning::PositionMode::from_str(&mode_str)
-            } else {
-                let follow = repo
-                    .get("follow_cursor")
-                    .ok()
-                    .flatten()
-                    .map(|v| v != "false")
-                    .unwrap_or(true);
-                if follow {
-                    crate::positioning::PositionMode::FollowCursor
-                } else {
-                    crate::positioning::PositionMode::FixedPosition
-                }
-            }
-        })
-        .unwrap_or(crate::positioning::PositionMode::FollowCursor);
+    let Some(state) = app.try_state::<std::sync::Arc<AppState>>() else {
+        return;
+    };
+    let cache = state.position_cache.lock();
+    let position_mode = cache.position_mode;
+
+    if cache.persist_window_size
+        && let (Some(w), Some(h)) = (cache.window_width, cache.window_height)
+    {
+        let scale = if position_mode == crate::positioning::PositionMode::FixedPosition {
+            let x = cache.window_x.unwrap_or(0);
+            let y = cache.window_y.unwrap_or(0);
+            crate::positioning::get_monitor_scale_at(window, x, y)
+        } else {
+            let (cx, cy) = crate::positioning::get_cursor_position();
+            crate::positioning::get_monitor_scale_at(window, cx, cy)
+        };
+        let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize {
+            width: (w * scale).round() as u32,
+            height: (h * scale).round() as u32,
+        }));
+    }
 
     if position_mode == crate::positioning::PositionMode::FixedPosition {
-        if let Some(state) = app.try_state::<std::sync::Arc<AppState>>() {
-            let repo = database::SettingsRepository::new(&state.db);
-            let x = repo.get_parsed::<i32>("window_x");
-            let y = repo.get_parsed::<i32>("window_y");
-            if let (Some(x), Some(y)) = (x, y) {
-                let _ = window.set_position(tauri::Position::Physical(
-                    tauri::PhysicalPosition::new(x, y),
-                ));
-            }
+        if let (Some(x), Some(y)) = (cache.window_x, cache.window_y) {
+            let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+                x, y,
+            )));
         }
     } else if let Err(e) = crate::positioning::position_window(window, position_mode) {
         tracing::warn!("Failed to position window: {}", e);
@@ -108,6 +104,21 @@ fn position_main_window(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
 }
 
 pub(crate) fn show_main_window(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    if crate::main_thread::is_main_thread() {
+        show_main_window_inner(app, window);
+        return;
+    }
+    let app = app.clone();
+    if let Err(err) = crate::main_thread::run_on_ui_thread(&app.clone(), move || {
+        if let Some(window) = app.get_webview_window("main") {
+            show_main_window_inner(&app, &window);
+        }
+    }) {
+        tracing::warn!("show_main_window dispatch failed: {err}");
+    }
+}
+
+fn show_main_window_inner(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
     position_main_window(app, window);
     crate::input_monitor::save_current_focus();
     let _ = window.set_focusable(false);
@@ -120,23 +131,51 @@ pub(crate) fn show_main_window(app: &tauri::AppHandle, window: &tauri::WebviewWi
 }
 
 pub(crate) fn hide_main_window(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    if crate::main_thread::is_main_thread() {
+        hide_main_window_inner(app, window);
+        return;
+    }
+    let app = app.clone();
+    if let Err(err) = crate::main_thread::run_on_ui_thread(&app.clone(), move || {
+        if let Some(window) = app.get_webview_window("main") {
+            hide_main_window_inner(&app, &window);
+        }
+    }) {
+        tracing::warn!("hide_main_window dispatch failed: {err}");
+    }
+}
+
+pub(crate) fn hide_main_window_inner(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
     save_window_size_if_enabled(app, window);
     let _ = window.set_focusable(false);
     let _ = window.hide();
     crate::keyboard_hook::set_window_state(crate::keyboard_hook::WindowState::Hidden);
     crate::input_monitor::disable_mouse_monitoring();
-    crate::commands::hide_preview_windows(app);
+    super::hide_preview_windows_inner(app);
     let _ = window.emit("window-hidden", ());
 }
 
 pub(crate) fn toggle_window_visibility(app: &tauri::AppHandle) {
+    if crate::main_thread::is_main_thread() {
+        toggle_window_visibility_inner(app);
+        return;
+    }
+    let app = app.clone();
+    if let Err(err) = crate::main_thread::run_on_ui_thread(&app.clone(), move || {
+        toggle_window_visibility_inner(&app)
+    }) {
+        tracing::warn!("toggle_window_visibility dispatch failed: {err}");
+    }
+}
+
+fn toggle_window_visibility_inner(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let is_visible = window.is_visible().unwrap_or(false);
         let is_minimized = window.is_minimized().unwrap_or(false);
         if is_visible && !is_minimized {
-            hide_main_window(app, &window);
+            hide_main_window_inner(app, &window);
         } else {
-            show_main_window(app, &window);
+            show_main_window_inner(app, &window);
         }
     }
 }
@@ -167,10 +206,18 @@ pub fn set_window_visibility(visible: bool) {
 
 #[tauri::command]
 pub async fn minimize_window(window: tauri::WebviewWindow) {
-    let _ = window.minimize();
-    crate::keyboard_hook::set_window_state(crate::keyboard_hook::WindowState::Hidden);
-    crate::input_monitor::disable_mouse_monitoring();
-    crate::commands::hide_preview_windows(window.app_handle());
+    let app = window.app_handle().clone();
+    let _ = crate::main_thread::run_on_ui_thread(&app, {
+        let app = app.clone();
+        move || {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.minimize();
+            }
+            crate::keyboard_hook::set_window_state(crate::keyboard_hook::WindowState::Hidden);
+            crate::input_monitor::disable_mouse_monitoring();
+            super::hide_preview_windows_inner(&app);
+        }
+    });
 }
 
 #[tauri::command]
@@ -219,52 +266,12 @@ pub fn set_window_effect(
     #[cfg(target_os = "windows")]
     {
         use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetWindowLongW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SWP_NOZORDER, SetWindowLongW, SetWindowPos, WS_EX_LAYERED,
-        };
 
         let raw_hwnd = window.hwnd().map_err(|e| e.to_string())?;
-        let hwnd = HWND(raw_hwnd.0 as *mut _);
+        let hwnd = HWND(raw_hwnd.0.cast());
 
         let is_effect = effect != "none";
-
-        unsafe {
-            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-            let has_layered = (ex_style as u32) & WS_EX_LAYERED.0 != 0;
-
-            if is_effect && has_layered {
-                SetWindowLongW(
-                    hwnd,
-                    GWL_EXSTYLE,
-                    ((ex_style as u32) & !WS_EX_LAYERED.0) as i32,
-                );
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                );
-            } else if !is_effect && !has_layered {
-                SetWindowLongW(
-                    hwnd,
-                    GWL_EXSTYLE,
-                    ((ex_style as u32) | WS_EX_LAYERED.0) as i32,
-                );
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                );
-            }
-        }
+        super::window_utils::set_ws_ex_layered(hwnd, !is_effect);
 
         let _ = window_vibrancy::clear_mica(&window);
         let _ = window_vibrancy::clear_acrylic(&window);
@@ -272,36 +279,18 @@ pub fn set_window_effect(
 
         let apply_result: Result<(), String> = match effect.as_str() {
             "mica" => window_vibrancy::apply_mica(&window, dark)
-                .map_err(|e| format!("Failed to apply mica: {}", e)),
+                .map_err(|e| format!("Failed to apply mica: {e}")),
             "acrylic" => window_vibrancy::apply_acrylic(&window, Some((0, 0, 0, 0)))
-                .map_err(|e| format!("Failed to apply acrylic: {}", e)),
+                .map_err(|e| format!("Failed to apply acrylic: {e}")),
             "tabbed" => window_vibrancy::apply_tabbed(&window, dark)
-                .map_err(|e| format!("Failed to apply tabbed: {}", e)),
+                .map_err(|e| format!("Failed to apply tabbed: {e}")),
             _ => Ok(()),
         };
 
         if let Err(ref e) = apply_result {
             tracing::warn!("Window effect '{}' not supported on this OS: {}", effect, e);
             // 恢复 WS_EX_LAYERED（应用失败时可能已被移除）
-            unsafe {
-                let cur_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-                if (cur_style as u32) & WS_EX_LAYERED.0 == 0 {
-                    SetWindowLongW(
-                        hwnd,
-                        GWL_EXSTYLE,
-                        ((cur_style as u32) | WS_EX_LAYERED.0) as i32,
-                    );
-                    let _ = SetWindowPos(
-                        hwnd,
-                        None,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                    );
-                }
-            }
+            super::window_utils::set_ws_ex_layered(hwnd, true);
         }
 
         apply_result?;

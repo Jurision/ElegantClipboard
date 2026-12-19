@@ -5,8 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
-use tracing::{debug, error, info, warn};
+use std::path::{Path, PathBuf};
+use tracing::{debug, info, warn};
 
 /// 日志文件大小上限：10 MB
 pub const DEFAULT_LOG_MAX_SIZE: u64 = 10 * 1024 * 1024;
@@ -98,7 +98,7 @@ impl AppConfig {
 
     /// 是否启用文件日志
     pub fn is_log_to_file(&self) -> bool {
-        self.log_to_file.unwrap_or(false)
+        self.log_to_file.unwrap_or(true)
     }
 
     /// 获取数据目录路径
@@ -110,8 +110,7 @@ impl AppConfig {
         }
         crate::database::get_default_db_path()
             .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."))
+            .map_or_else(|| PathBuf::from("."), std::path::Path::to_path_buf)
     }
 }
 
@@ -125,7 +124,7 @@ pub fn migrate_data(old_path: &PathBuf, new_path: &PathBuf) -> Result<MigrationR
     info!("Migrating data: {:?} -> {:?}", old_path, new_path);
 
     // 确保新目录存在
-    fs::create_dir_all(new_path).map_err(|e| format!("创建新目录失败: {}", e))?;
+    fs::create_dir_all(new_path).map_err(|e| format!("创建新目录失败: {e}"))?;
 
     let mut result = MigrationResult::default();
 
@@ -133,26 +132,9 @@ pub fn migrate_data(old_path: &PathBuf, new_path: &PathBuf) -> Result<MigrationR
     let old_db = old_path.join("clipboard.db");
     let new_db = new_path.join("clipboard.db");
     if old_db.exists() {
-        // 复制数据库相关文件（db, db-wal, db-shm）
-        for ext in &["", "-wal", "-shm"] {
-            let old_file = old_path.join(format!("clipboard.db{}", ext));
-            let new_file = new_path.join(format!("clipboard.db{}", ext));
-            if old_file.exists() {
-                match fs::copy(&old_file, &new_file) {
-                    Ok(bytes) => {
-                        info!("Copied {:?} ({} bytes)", old_file, bytes);
-                        result.files_copied += 1;
-                        result.bytes_copied += bytes;
-                    }
-                    Err(e) => {
-                        error!("Failed to copy {:?}: {}", old_file, e);
-                        result
-                            .errors
-                            .push(format!("Failed to copy {:?}: {}", old_file, e));
-                    }
-                }
-            }
-        }
+        let bytes = crate::database::vault::migrate_to(&old_db, &new_db)?;
+        result.bytes_copied += bytes;
+        result.files_copied += 2;
         result.db_migrated = new_db.exists();
     }
 
@@ -176,7 +158,7 @@ pub fn migrate_data(old_path: &PathBuf, new_path: &PathBuf) -> Result<MigrationR
                         Err(e) => {
                             result
                                 .errors
-                                .push(format!("Failed to copy {:?}: {}", file_name, e));
+                                .push(format!("Failed to copy {file_name:?}: {e}"));
                         }
                     }
                 }
@@ -185,11 +167,46 @@ pub fn migrate_data(old_path: &PathBuf, new_path: &PathBuf) -> Result<MigrationR
         result.images_migrated = new_images.exists();
     }
 
+    // 迁移 staging 目录（递归）
+    let old_staged = old_path.join("staged");
+    let new_staged = new_path.join("staged");
+    if old_staged.exists() && old_staged.is_dir() {
+        copy_dir_recursive(&old_staged, &new_staged, &mut result);
+    }
+
     info!(
         "Migration complete: {} files, {} bytes",
         result.files_copied, result.bytes_copied
     );
     Ok(result)
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path, result: &mut MigrationResult) {
+    if fs::create_dir_all(dst).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(src) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let old_file = entry.path();
+        let new_file = dst.join(entry.file_name());
+        if old_file.is_dir() {
+            copy_dir_recursive(&old_file, &new_file, result);
+        } else if old_file.is_file() {
+            match fs::copy(&old_file, &new_file) {
+                Ok(bytes) => {
+                    result.files_copied += 1;
+                    result.bytes_copied += bytes;
+                }
+                Err(e) => {
+                    result
+                        .errors
+                        .push(format!("Failed to copy {:?}: {e}", entry.file_name()));
+                }
+            }
+        }
+    }
 }
 
 /// 数据迁移结果

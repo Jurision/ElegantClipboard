@@ -2,6 +2,7 @@
 <html>
 <head>
   <meta charset="UTF-8" />
+  <link rel="stylesheet" href="/surface-tokens.css" />
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     html, body {
@@ -24,30 +25,42 @@
       left: auto;
       right: 0;
     }
+    #panel {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      border-radius: var(--preview-radius);
+      box-shadow: var(--preview-shadow);
+      overflow: hidden;
+    }
     img {
       display: block;
       width: 100%;
       height: 100%;
       object-fit: contain;
       opacity: 0;
-      transition: opacity 0.15s ease;
-      border-radius: 4px;
-      box-shadow: 0 2px 12px rgba(0,0,0,0.25);
+      transition: opacity var(--motion-normal) var(--motion-ease);
     }
     img.loaded { opacity: 1; }
     #badge {
       position: absolute;
-      bottom: 6px;
-      right: 6px;
-      background: rgba(0,0,0,0.6);
-      color: #fff;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      font-size: 12px;
+      bottom: var(--space-badge-offset);
+      right: var(--space-badge-offset);
+      background: var(--preview-badge-bg);
+      color: var(--preview-badge-fg);
+      font-family: var(
+        --ui-font-family,
+        -apple-system,
+        BlinkMacSystemFont,
+        "Segoe UI",
+        sans-serif
+      );
+      font-size: var(--text-badge-size);
       font-weight: 600;
-      padding: 2px 8px;
-      border-radius: 4px;
+      padding: var(--space-badge-padding-y) var(--space-badge-padding-x);
+      border-radius: var(--radius-md);
       opacity: 0;
-      transition: opacity 0.3s ease;
+      transition: opacity var(--motion-relaxed) var(--motion-ease);
       pointer-events: none;
       white-space: nowrap;
     }
@@ -56,17 +69,27 @@
 </head>
 <body>
   <div id="wrap">
-    <img id="preview" />
-    <div id="badge"></div>
+    <div id="panel">
+      <img id="preview" />
+      <div id="badge"></div>
+    </div>
   </div>
+  <script src="/preview-presentation.js"></script>
   <script>
     const wrap = document.getElementById('wrap');
     const img = document.getElementById('preview');
     const badge = document.getElementById('badge');
+    const root = document.documentElement;
     let hideTimer = null;
     let animRaf = null;
     const currentRect = { width: 0, height: 0, top: 0 };
     const targetRect = { width: 0, height: 0, top: 0 };
+
+    applyPreviewPresentation(root, {
+      theme: window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light',
+      sharpCorners: false,
+      colorTheme: 'default',
+    });
 
     function applyRect(rect) {
       wrap.style.width = rect.width + 'px';
@@ -126,7 +149,9 @@
       const { convertFileSrc } = window.__TAURI__.core;
 
       listen('image-preview-update', (event) => {
-        const { imagePath, width, height, offsetY, align } = event.payload;
+        const payload = event.payload || {};
+        const { imagePath, width, height, offsetY, align } = payload;
+        applyPreviewPresentation(root, payload);
         img.classList.remove('loaded');
         clearBadge();
         document.body.className = align === 'right' ? 'align-right' : '';
@@ -142,7 +167,9 @@
       });
 
       listen('image-preview-zoom', (event) => {
-        const { width, height, offsetY, percent, active, align } = event.payload;
+        const payload = event.payload || {};
+        const { width, height, offsetY, percent, active, align } = payload;
+        applyPreviewPresentation(root, payload);
         if (align) document.body.className = align === 'right' ? 'align-right' : '';
         targetRect.width = width || 0;
         targetRect.height = height || 0;
@@ -163,6 +190,10 @@
         targetRect.height = 0;
         targetRect.top = 0;
         applyRect(currentRect);
+      });
+
+      listen('image-preview-theme', (event) => {
+        applyPreviewPresentation(root, event?.payload || {});
       });
 
       img.addEventListener('load', () => img.classList.add('loaded'));

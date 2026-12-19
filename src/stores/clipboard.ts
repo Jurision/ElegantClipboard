@@ -1,14 +1,16 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import debounce from "lodash.debounce";
 import { create } from "zustand";
 import { cancelPendingFocusRestore } from "@/hooks/useInputFocus";
 import { logError } from "@/lib/logger";
-import { playCopySound, playPasteSound } from "@/lib/sounds";
+import { playCopySound, setupPasteSoundListeners } from "@/lib/sounds";
+import { mergeCaptureItem, matchesListFilter } from "@/stores/clipboard-merge";
 import { useUISettings } from "@/stores/ui-settings";
 
 export interface ClipboardItem {
   id: number;
-  content_type: "text" | "image" | "html" | "rtf" | "files";
+  content_type: "text" | "image" | "html" | "rtf" | "files" | "url";
   text_content: string | null;
   html_content: string | null;
   rtf_content: string | null;
@@ -30,6 +32,8 @@ export interface ClipboardItem {
   char_count: number | null;
   source_app_name: string | null;
   source_app_icon: string | null;
+  /** 所属自定义分组 ID（null = 默认分组） */
+  group_id: number | null;
   /** 所有文件是否存在（仅 files 类型，查询时计算） */
   files_valid?: boolean;
 }
@@ -69,6 +73,8 @@ interface ClipboardState {
   pasteAsPlainText: (id: number) => Promise<void>;
   clearHistory: (contentType?: string | null) => Promise<void>;
   refresh: () => Promise<void>;
+  /** 剪贴板捕获后增量更新列表（单条 IPC） */
+  applyCaptureUpdate: (id: number) => Promise<void>;
   /** 重置视图：清除搜索、类型筛选，滚动到顶部，刷新 */
   resetView: () => Promise<void>;
   setupListener: () => Promise<() => void>;
@@ -91,10 +97,8 @@ async function doPaste(
 ) {
   try {
     cancelPendingFocusRestore();
-    playPasteSound("immediate");
     const { pasteCloseWindow, pasteMoveToTop } = useUISettings.getState();
     await invoke(command, { id, closeWindow: pasteCloseWindow });
-    playPasteSound("after_success");
     if (pasteMoveToTop) {
       invoke("bump_item_to_top", { id }).then(() => get().refresh()).catch((e) => logError("Failed to bump item to top:", e));
     }
@@ -126,7 +130,7 @@ export const useClipboardStore = create<ClipboardState>((set, get) => ({
         pinnedOnly: false,
         favoriteOnly: isFavoritesView,
         groupId: state.selectedGroupId,
-        limit: options.limit ?? null,
+        limit: options.limit,
         offset: options.offset ?? 0,
       });
       if (get()._fetchId === fetchId) {
@@ -236,6 +240,7 @@ export const useClipboardStore = create<ClipboardState>((set, get) => ({
     await doPaste(get, id, "paste_content_as_plain");
   },
 
+  // contentType=null 时后端 Option<String> 为 None，清除所有类型（正确行为）
   clearHistory: async (contentType = null) => {
     try {
       await invoke<number>("clear_history", {
@@ -252,6 +257,31 @@ export const useClipboardStore = create<ClipboardState>((set, get) => ({
     await get().fetchItems();
   },
 
+  applyCaptureUpdate: async (id: number) => {
+    const state = get();
+    if (state.searchQuery) {
+      await get().fetchItems();
+      return;
+    }
+
+    try {
+      const item = await invoke<ClipboardItem | null>("get_clipboard_item", { id });
+      if (!item) {
+        return;
+      }
+      if (!matchesListFilter(item, state.selectedGroup, state.selectedGroupId)) {
+        return;
+      }
+      set((s) => ({
+        items: mergeCaptureItem(s.items, item),
+        activeIndex: -1,
+      }));
+    } catch (error) {
+      logError("Failed to apply capture update:", error);
+      await get().fetchItems();
+    }
+  },
+
   resetView: async () => {
     // 仅重置搜索和类型筛选，保留分组选择
     set((state) => ({
@@ -266,12 +296,26 @@ export const useClipboardStore = create<ClipboardState>((set, get) => ({
   },
 
   setupListener: async () => {
-    const unlisten = await listen<number>("clipboard-updated", async () => {
-      playCopySound("immediate");
-      await get().refresh();
+    const unlistenPasteSound = await setupPasteSoundListeners();
+
+    // 防抖合并快速连续的剪贴板变化事件，避免 IPC 风暴
+    const debouncedCaptureUpdate = debounce(async (id: number) => {
+      await get().applyCaptureUpdate(id);
       playCopySound("after_success");
+    }, 50, { leading: false, trailing: true });
+
+    const unlisten = await listen<number>("clipboard-updated", (event) => {
+      const id = event.payload;
+      if (typeof id !== "number" || !Number.isFinite(id)) {
+        return;
+      }
+      playCopySound("immediate");
+      void debouncedCaptureUpdate(id);
     });
-    return unlisten;
+    return () => {
+      unlistenPasteSound();
+      unlisten();
+    };
   },
 
   // 批量选择

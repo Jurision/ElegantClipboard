@@ -3,13 +3,18 @@ mod clipboard;
 mod commands;
 mod config;
 mod database;
+mod hotkey;
 mod input_monitor;
 mod keyboard_hook;
+mod main_thread;
 mod positioning;
+mod proxy;
 mod shortcut;
 mod task_scheduler;
 mod tray;
 mod updater;
+mod utils;
+mod webdav;
 mod win_v_registry;
 
 use clipboard::ClipboardMonitor;
@@ -119,30 +124,30 @@ pub fn toggle_shortcuts_disabled(app: &tauri::AppHandle) -> bool {
         }
         unregister_shortcut_list(app, &CURRENT_QUICK_PASTE_SHORTCUTS.read());
         unregister_shortcut_list(app, &CURRENT_FAVORITE_PASTE_SHORTCUTS.read());
+        commands::translate::unregister_translate_selection_shortcut(app);
         tracing::info!("All shortcuts disabled (except Win+V)");
     } else {
         if let Some(sc) = parse_shortcut(&get_current_shortcut()) {
-            let _ = app
-                .global_shortcut()
-                .on_shortcut(sc, on_toggle_shortcut);
+            let _ = app.global_shortcut().on_shortcut(sc, on_toggle_shortcut);
         }
         let shortcuts = CURRENT_QUICK_PASTE_SHORTCUTS.read().clone();
         apply_paste_shortcuts(app, &shortcuts, PasteKind::Quick);
         let fav_shortcuts = CURRENT_FAVORITE_PASTE_SHORTCUTS.read().clone();
         apply_paste_shortcuts(app, &fav_shortcuts, PasteKind::Favorite);
+        let _ = commands::translate::register_translate_selection_shortcut(app);
         tracing::info!("All shortcuts re-enabled");
     }
     disabled
 }
 
 fn default_quick_paste_shortcuts() -> Vec<String> {
-    let mut defaults: Vec<String> = (1..=9).map(|slot| format!("Alt+{}", slot)).collect();
+    let mut defaults: Vec<String> = (1..=9).map(|slot| format!("Alt+{slot}")).collect();
     defaults.push("Alt+0".to_string());
     defaults
 }
 
 fn quick_paste_setting_key(slot: u8) -> String {
-    format!("quick_paste_shortcut_{}", slot)
+    format!("quick_paste_shortcut_{slot}")
 }
 
 fn normalize_shortcut_value(value: &str) -> String {
@@ -160,7 +165,7 @@ fn on_toggle_shortcut(
     }
 }
 
-fn shortcut_has_modifier(shortcut: &str) -> bool {
+pub(crate) fn shortcut_has_modifier(shortcut: &str) -> bool {
     shortcut
         .split('+')
         .map(|part| part.trim().to_uppercase())
@@ -170,6 +175,46 @@ fn shortcut_has_modifier(shortcut: &str) -> bool {
                 "CTRL" | "CONTROL" | "ALT" | "WIN" | "SUPER" | "META" | "CMD"
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shortcut_has_modifier;
+
+    #[test]
+    fn pure_letter_has_no_modifier() {
+        assert!(!shortcut_has_modifier("A"));
+        assert!(!shortcut_has_modifier("V"));
+    }
+
+    #[test]
+    fn ctrl_modifier() {
+        assert!(shortcut_has_modifier("CTRL+V"));
+        assert!(shortcut_has_modifier("CONTROL+V"));
+    }
+
+    #[test]
+    fn alt_modifier() {
+        assert!(shortcut_has_modifier("ALT+N"));
+    }
+
+    #[test]
+    fn win_modifier() {
+        assert!(shortcut_has_modifier("WIN+V"));
+        assert!(shortcut_has_modifier("SUPER+V"));
+        assert!(shortcut_has_modifier("META+V"));
+        assert!(shortcut_has_modifier("CMD+V"));
+    }
+
+    #[test]
+    fn empty_string() {
+        assert!(!shortcut_has_modifier(""));
+    }
+
+    #[test]
+    fn with_spaces() {
+        assert!(shortcut_has_modifier("CTRL + SHIFT + V"));
+    }
 }
 
 fn load_quick_paste_shortcuts(repo: &SettingsRepository) -> Vec<String> {
@@ -193,7 +238,7 @@ fn default_favorite_paste_shortcuts() -> Vec<String> {
 }
 
 fn favorite_paste_setting_key(slot: u8) -> String {
-    format!("favorite_paste_shortcut_{}", slot)
+    format!("favorite_paste_shortcut_{slot}")
 }
 
 fn load_favorite_paste_shortcuts(repo: &SettingsRepository) -> Vec<String> {
@@ -209,14 +254,14 @@ fn load_favorite_paste_shortcuts(repo: &SettingsRepository) -> Vec<String> {
 
 /// 若快捷键的主键是数字（0-9），返回对应的小键盘变体字符串，如 "Alt+1" → "Alt+Numpad1"
 fn numpad_variant_str(shortcut_str: &str) -> Option<String> {
-    let parts: Vec<&str> = shortcut_str.split('+').map(|s| s.trim()).collect();
+    let parts: Vec<&str> = shortcut_str.split('+').map(str::trim).collect();
     let last = *parts.last()?;
     if last.len() == 1 && last.chars().next()?.is_ascii_digit() {
         let mut result = parts[..parts.len() - 1].join("+");
         if !result.is_empty() {
             result.push('+');
         }
-        result.push_str(&format!("Numpad{}", last));
+        result.push_str(&format!("Numpad{last}"));
         Some(result)
     } else {
         None
@@ -249,15 +294,9 @@ fn apply_paste_shortcuts(
             continue;
         }
 
-        let parsed = match parse_shortcut(&normalized) {
-            Some(v) => v,
-            None => {
-                failures.insert(
-                    slot,
-                    format!("{} {} 快捷键格式无效: {}", label, slot, normalized),
-                );
-                continue;
-            }
+        let Some(parsed) = parse_shortcut(&normalized) else {
+            failures.insert(slot, format!("{label} {slot} 快捷键格式无效: {normalized}"));
+            continue;
         };
 
         let make_handler = |slot: u8, kind: PasteKind| {
@@ -273,7 +312,16 @@ fn apply_paste_shortcuts(
                     if any_focused {
                         return;
                     }
-                    if PASTE_IN_PROGRESS.load(std::sync::atomic::Ordering::Acquire) {
+                    // 原子 CAS 设置标志：成功才继续，避免 CHECK-SET 跨线程竞态
+                    if PASTE_IN_PROGRESS
+                        .compare_exchange(
+                            false,
+                            true,
+                            std::sync::atomic::Ordering::Acquire,
+                            std::sync::atomic::Ordering::Relaxed,
+                        )
+                        .is_err()
+                    {
                         return;
                     }
                     let active_slots = match kind {
@@ -284,37 +332,54 @@ fn apply_paste_shortcuts(
                     let state = app.state::<Arc<AppState>>().inner().clone();
                     let app_handle = app.clone();
                     std::thread::spawn(move || {
-                        let _guard = QUICK_PASTE_LOCK.lock();
-                        PASTE_IN_PROGRESS.store(true, std::sync::atomic::Ordering::Release);
-                        if is_first {
-                            let result = match kind {
-                                PasteKind::Quick => commands::clipboard::quick_paste_by_slot(
-                                    &state,
-                                    &app_handle,
-                                    slot,
-                                ),
-                                PasteKind::Favorite => {
-                                    commands::clipboard::quick_paste_favorite_by_slot(
+                        // catch_unwind 确保 panic 时也能重置标志，避免快捷键永久失效
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let _guard = QUICK_PASTE_LOCK.lock();
+                            if is_first {
+                                let result = match kind {
+                                    PasteKind::Quick => commands::clipboard::quick_paste_by_slot(
                                         &state,
                                         &app_handle,
                                         slot,
-                                    )
+                                    ),
+                                    PasteKind::Favorite => {
+                                        commands::clipboard::quick_paste_favorite_by_slot(
+                                            &state,
+                                            &app_handle,
+                                            slot,
+                                        )
+                                    }
+                                };
+                                if let Err(err) = result {
+                                    tracing::warn!(
+                                        "{} {} paste failed: {}",
+                                        kind.label(),
+                                        slot,
+                                        err
+                                    );
+                                    active_slots.lock().remove(&slot);
                                 }
-                            };
-                            if let Err(err) = result {
-                                tracing::warn!("{} {} paste failed: {}", kind.label(), slot, err);
-                                active_slots.lock().remove(&slot);
+                            } else {
+                                std::thread::sleep(std::time::Duration::from_millis(50));
+                                if let Err(err) =
+                                    commands::run_simulate_paste_with_sound(&app_handle)
+                                {
+                                    tracing::warn!(
+                                        "{} {} repeat paste failed: {}",
+                                        kind.label(),
+                                        slot,
+                                        err
+                                    );
+                                }
                             }
-                        } else {
-                            std::thread::sleep(std::time::Duration::from_millis(50));
-                            if let Err(err) = commands::clipboard::simulate_paste() {
-                                tracing::warn!(
-                                    "{} {} repeat paste failed: {}",
-                                    kind.label(),
-                                    slot,
-                                    err
-                                );
-                            }
+                        }));
+                        if let Err(panic) = result {
+                            tracing::error!(
+                                "{} {} paste thread panicked: {:?}",
+                                kind.label(),
+                                slot,
+                                panic
+                            );
                         }
                         PASTE_IN_PROGRESS.store(false, std::sync::atomic::Ordering::Release);
                     });
@@ -334,7 +399,7 @@ fn apply_paste_shortcuts(
         if let Err(err) = reg_result {
             failures.insert(
                 slot,
-                format!("{} {} 注册失败（{}）: {}", label, slot, normalized, err),
+                format!("{label} {slot} 注册失败（{normalized}）: {err}"),
             );
         }
 
@@ -368,12 +433,23 @@ fn rotate_log_if_needed(log_path: &std::path::Path, max_size: u64) {
 }
 
 fn init_logging(config: &AppConfig) {
-    let stdout_layer = fmt::layer()
-        .with_timer(LocalTimer)
-        .with_target(false)
-        .with_thread_ids(false)
-        .with_file(true)
-        .with_line_number(true);
+    // stdout 层：debug 构建始终启用（cargo tauri dev 可看日志）；
+    // release 构建仅当环境变量 EC_LOG_STDOUT=1 时启用（用户从终端启动调试）。
+    let stdout_layer = {
+        #[cfg(debug_assertions)]
+        let enable = true;
+        #[cfg(not(debug_assertions))]
+        let enable = std::env::var("EC_LOG_STDOUT").is_ok_and(|v| v == "1");
+
+        enable.then(|| {
+            fmt::layer()
+                .with_timer(LocalTimer)
+                .with_target(false)
+                .with_thread_ids(false)
+                .with_file(true)
+                .with_line_number(true)
+        })
+    };
 
     let file_layer = if config.is_log_to_file() {
         let log_path = config.get_log_path();
@@ -419,6 +495,40 @@ fn init_logging(config: &AppConfig) {
         .init();
 }
 
+fn load_position_cache(repo: &SettingsRepository) -> commands::PositionCache {
+    let position_mode = if let Some(mode_str) = repo.get("position_mode").ok().flatten() {
+        crate::positioning::PositionMode::from_str(&mode_str)
+    } else {
+        let follow = repo
+            .get("follow_cursor")
+            .ok()
+            .flatten()
+            .is_none_or(|v| v != "false");
+        if follow {
+            crate::positioning::PositionMode::FollowCursor
+        } else {
+            crate::positioning::PositionMode::FixedPosition
+        }
+    };
+    let persist_window_size = repo
+        .get("persist_window_size")
+        .ok()
+        .flatten()
+        .is_none_or(|v| v != "false");
+    let window_width = repo.get_parsed::<f64>("window_width");
+    let window_height = repo.get_parsed::<f64>("window_height");
+    let window_x = repo.get_parsed::<i32>("window_x");
+    let window_y = repo.get_parsed::<i32>("window_y");
+    commands::PositionCache {
+        position_mode,
+        persist_window_size,
+        window_width,
+        window_height,
+        window_x,
+        window_y,
+    }
+}
+
 fn migrate_legacy_settings(repo: &SettingsRepository) {
     let migrations = [
         ("hotkey", "global_shortcut"),
@@ -454,9 +564,7 @@ async fn enable_winv_replacement(app: tauri::AppHandle) -> Result<(), String> {
 
     if let Err(e) = win_v_registry::disable_win_v_hotkey(true) {
         if let Some(sc) = saved_shortcut {
-            let _ = app
-                .global_shortcut()
-                .on_shortcut(sc, on_toggle_shortcut);
+            let _ = app.global_shortcut().on_shortcut(sc, on_toggle_shortcut);
         }
         return Err(e);
     }
@@ -467,16 +575,16 @@ async fn enable_winv_replacement(app: tauri::AppHandle) -> Result<(), String> {
     {
         let _ = win_v_registry::enable_win_v_hotkey(true);
         if let Some(sc) = saved_shortcut {
-            let _ = app
-                .global_shortcut()
-                .on_shortcut(sc, on_toggle_shortcut);
+            let _ = app.global_shortcut().on_shortcut(sc, on_toggle_shortcut);
         }
-        return Err(format!("Failed to register Win+V shortcut: {}", e));
+        return Err(format!("Failed to register Win+V shortcut: {e}"));
     }
 
     let state = app.state::<Arc<AppState>>();
     let settings_repo = database::SettingsRepository::new(&state.db);
-    let _ = settings_repo.set("winv_replacement", "true");
+    if let Err(e) = settings_repo.set("winv_replacement", "true") {
+        tracing::warn!(error = %e, "Failed to save winv_replacement setting");
+    }
     Ok(())
 }
 
@@ -495,7 +603,9 @@ async fn disable_winv_replacement(app: tauri::AppHandle) -> Result<(), String> {
 
     let state = app.state::<Arc<AppState>>();
     let settings_repo = database::SettingsRepository::new(&state.db);
-    let _ = settings_repo.set("winv_replacement", "false");
+    if let Err(e) = settings_repo.set("winv_replacement", "false") {
+        tracing::warn!(error = %e, "Failed to save winv_replacement setting");
+    }
     Ok(())
 }
 
@@ -506,8 +616,8 @@ async fn is_winv_replacement_enabled(_app: tauri::AppHandle) -> bool {
 
 #[tauri::command]
 async fn update_shortcut(app: tauri::AppHandle, new_shortcut: String) -> Result<String, String> {
-    let new_sc = parse_shortcut(&new_shortcut)
-        .ok_or_else(|| format!("Invalid shortcut: {}", new_shortcut))?;
+    let new_sc =
+        parse_shortcut(&new_shortcut).ok_or_else(|| format!("Invalid shortcut: {new_shortcut}"))?;
 
     if !shortcut_has_modifier(&new_shortcut) {
         return Err("快捷键至少包含一个修饰键 (Ctrl/Alt/Win)".to_string());
@@ -519,7 +629,7 @@ async fn update_shortcut(app: tauri::AppHandle, new_shortcut: String) -> Result<
 
     app.global_shortcut()
         .on_shortcut(new_sc, on_toggle_shortcut)
-        .map_err(|e| format!("Failed to register shortcut: {}", e))?;
+        .map_err(|e| format!("Failed to register shortcut: {e}"))?;
 
     *CURRENT_SHORTCUT.write() = Some(new_shortcut.clone());
 
@@ -554,7 +664,7 @@ fn set_paste_shortcut_inner(
     kind: PasteKind,
 ) -> Result<(), String> {
     if !(1..=10).contains(&slot) {
-        return Err("slot must be between 1 and 9".to_string());
+        return Err("slot must be between 1 and 10".to_string());
     }
 
     let normalized = normalize_shortcut_value(&shortcut);
@@ -566,8 +676,8 @@ fn set_paste_shortcut_inner(
         {
             return Err("快速粘贴不支持 Win 修饰键（Win+数字 是系统任务栏快捷键）".to_string());
         }
-        let parsed = parse_shortcut(&normalized)
-            .ok_or_else(|| format!("Invalid shortcut: {}", normalized))?;
+        let parsed =
+            parse_shortcut(&normalized).ok_or_else(|| format!("Invalid shortcut: {normalized}"))?;
         if !shortcut_has_modifier(&normalized) {
             return Err("快捷键至少包含一个修饰键 (Ctrl/Alt)".to_string());
         }
@@ -575,7 +685,7 @@ fn set_paste_shortcut_inner(
         if let Some(main_parsed) = parse_shortcut(&main_sc)
             && parsed == main_parsed
         {
-            return Err(format!("与呼出快捷键 {} 冲突", main_sc));
+            return Err(format!("与呼出快捷键 {main_sc} 冲突"));
         }
     }
 
@@ -633,6 +743,33 @@ pub fn run() {
     let config = AppConfig::load();
     init_logging(&config);
 
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        os = std::env::consts::OS,
+        arch = std::env::consts::ARCH,
+        data_dir = %config.get_data_dir().display(),
+        log_to_file = config.is_log_to_file(),
+        "ElegantClipboard starting"
+    );
+
+    // 捕获 panic 并写入日志；release 使用 panic=abort，panic 信息默认会丢失
+    std::panic::set_hook(Box::new(|info| {
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            s.to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "unknown panic payload".to_string()
+        };
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_else(|| "unknown location".to_string());
+        let msg = format!("PANIC at {}: {}", location, payload);
+        tracing::error!("{}", msg);
+        eprintln!("{}", msg);
+    }));
+
     match tauri::webview_version() {
         Ok(ver) => tracing::info!("WebView2 runtime version: {}", ver),
         Err(e) => tracing::warn!("WebView2 version query failed: {}", e),
@@ -671,21 +808,30 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(move |app| {
+            main_thread::init();
+
             let db_path = config.get_db_path();
             let images_path = config.get_images_path();
 
-            commands::data_transfer::apply_pending_import(&db_path);
+            database::vault::apply_import(&db_path)?;
 
-            let db = Database::new(db_path).map_err(|e| e.to_string())?;
+            let db = Database::new(db_path).map_err(|e| {
+                tracing::error!("Database initialization failed: {}", e);
+                e.to_string()
+            })?;
 
             let monitor = ClipboardMonitor::new();
             monitor.init(&db, images_path);
 
             let active_group_id = monitor.active_group_id();
+            let settings_repo = database::SettingsRepository::new(&db);
+            let position_cache =
+                Arc::new(parking_lot::Mutex::new(load_position_cache(&settings_repo)));
             let state = Arc::new(AppState {
                 db,
                 monitor,
                 active_group_id,
+                position_cache,
             });
 
             let settings_repo = database::SettingsRepository::new(&state.db);
@@ -711,6 +857,38 @@ pub fn run() {
             }
 
             let saved_shortcut = settings_repo.get_or("global_shortcut", "Alt+C");
+
+            // 启动后 5 秒后台执行过期清理与孤儿媒体缓存回收（不阻塞首屏启动）
+            {
+                let cleanup_db = state.db.clone();
+                let cleanup_data_dir = AppConfig::load().get_data_dir();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    let srepo = database::SettingsRepository::new(&cleanup_db);
+                    let crepo = database::ClipboardRepository::new(&cleanup_db);
+                    let text_days = srepo.get_parsed::<i64>("auto_cleanup_days").unwrap_or(30);
+                    let media_days = srepo.get_parsed::<i64>("media_cleanup_days").unwrap_or(7);
+                    if text_days > 0
+                        && let Ok((d, imgs, payloads)) =
+                            crepo.delete_expired_all_groups(text_days, Some("text,html,rtf,url"))
+                    {
+                        clipboard::cleanup_deleted_assets(&imgs, &payloads);
+                        if d > 0 {
+                            tracing::info!("Startup cleanup: removed {d} expired text items");
+                        }
+                    }
+                    if media_days > 0
+                        && let Ok((d, imgs, payloads)) =
+                            crepo.delete_expired_all_groups(media_days, Some("image,files"))
+                    {
+                        clipboard::cleanup_deleted_assets(&imgs, &payloads);
+                        if d > 0 {
+                            tracing::info!("Startup cleanup: removed {d} expired media/file items");
+                        }
+                    }
+                    clipboard::cleanup_orphan_assets(&cleanup_db, &cleanup_data_dir);
+                });
+            }
 
             state.monitor.start(app.handle().clone());
             app.manage(state);
@@ -746,8 +924,15 @@ pub fn run() {
                     .get("persist_window_size")
                     .ok()
                     .flatten()
-                    .map(|v| v != "false")
-                    .unwrap_or(true);
+                    .is_none_or(|v| v != "false");
+                // 先确定定位模式，再用目标显示器的 scale 设置尺寸
+                let position_mode = settings_repo
+                    .get("position_mode")
+                    .ok()
+                    .flatten()
+                    .map_or(crate::positioning::PositionMode::FollowCursor, |v| {
+                        crate::positioning::PositionMode::from_str(&v)
+                    });
                 if persist {
                     let custom_width = settings_repo
                         .get("window_width")
@@ -760,19 +945,21 @@ pub fn run() {
                         .flatten()
                         .and_then(|v| v.parse::<f64>().ok());
                     if let (Some(w), Some(h)) = (custom_width, custom_height) {
-                        let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize {
-                            width: w,
-                            height: h,
+                        let scale =
+                            if position_mode == crate::positioning::PositionMode::FixedPosition {
+                                let x = settings_repo.get_parsed::<i32>("window_x").unwrap_or(0);
+                                let y = settings_repo.get_parsed::<i32>("window_y").unwrap_or(0);
+                                crate::positioning::get_monitor_scale_at(&window, x, y)
+                            } else {
+                                let (cx, cy) = crate::positioning::get_cursor_position();
+                                crate::positioning::get_monitor_scale_at(&window, cx, cy)
+                            };
+                        let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize {
+                            width: (w * scale).round() as u32,
+                            height: (h * scale).round() as u32,
                         }));
                     }
                 }
-                // 启动阶段恢复「上一次位置」，覆盖托盘左键首次显示路径
-                let position_mode = settings_repo
-                    .get("position_mode")
-                    .ok()
-                    .flatten()
-                    .map(|v| crate::positioning::PositionMode::from_str(&v))
-                    .unwrap_or(crate::positioning::PositionMode::FollowCursor);
                 if position_mode == crate::positioning::PositionMode::FixedPosition {
                     let x = settings_repo
                         .get("window_x")
@@ -798,36 +985,9 @@ pub fn run() {
                     // 启动时设置 WS_EX_LAYERED 确保窗口不透明，防止 Win10 无 DWM 特效时闪烁
                     {
                         use windows::Win32::Foundation::HWND;
-                        use windows::Win32::UI::WindowsAndMessaging::{
-                            GWL_EXSTYLE, GetWindowLongW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-                            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPos,
-                            WS_EX_LAYERED,
-                        };
                         if let Ok(raw_hwnd) = window.hwnd() {
-                            let hwnd = HWND(raw_hwnd.0 as *mut _);
-                            unsafe {
-                                let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-                                if (ex_style as u32) & WS_EX_LAYERED.0 == 0 {
-                                    SetWindowLongW(
-                                        hwnd,
-                                        GWL_EXSTYLE,
-                                        ((ex_style as u32) | WS_EX_LAYERED.0) as i32,
-                                    );
-                                    let _ = SetWindowPos(
-                                        hwnd,
-                                        None,
-                                        0,
-                                        0,
-                                        0,
-                                        0,
-                                        SWP_NOMOVE
-                                            | SWP_NOSIZE
-                                            | SWP_NOZORDER
-                                            | SWP_NOACTIVATE
-                                            | SWP_FRAMECHANGED,
-                                    );
-                                }
-                            }
+                            let hwnd = HWND(raw_hwnd.0.cast());
+                            crate::commands::window_utils::set_ws_ex_layered(hwnd, true);
                         }
                     }
 
@@ -844,10 +1004,40 @@ pub fn run() {
 
                 input_monitor::init(window);
                 input_monitor::start_monitoring();
+
+                #[cfg(target_os = "windows")]
+                {
+                    let hidden_helpers =
+                        commands::window_utils::hide_tauri_system_invisible_windows(
+                            &app.config().identifier,
+                        );
+                    if hidden_helpers > 0 {
+                        tracing::info!("Hidden {hidden_helpers} Tauri system helper window(s)");
+                    }
+                }
             }
 
             #[cfg(target_os = "windows")]
             commands::settings::start_accent_color_watcher(app.handle().clone());
+
+            // 初始化热键系统
+            hotkey::start(app.handle().clone());
+
+            // 启动 WebDAV 同步插件（仅在启用时初始化，禁用时零占用）
+            {
+                let app_state = app.state::<Arc<AppState>>();
+                let settings = SettingsRepository::new(&app_state.db);
+                if settings.get_bool("plugin_webdav_enabled", false) {
+                    webdav::start_auto_sync_task(
+                        app_state.db.clone(),
+                        AppConfig::load().get_data_dir(),
+                    );
+                }
+                if settings.get_bool("plugin_translate_enabled", false) {
+                    let _ =
+                        commands::translate::register_translate_selection_shortcut(app.handle());
+                }
+            }
 
             {
                 use tauri_plugin_notification::NotificationExt;
@@ -861,8 +1051,7 @@ pub fn run() {
                     .builder()
                     .title("ElegantClipboard 已启动")
                     .body(format!(
-                        "程序已在后台运行，按 {} 打开剪贴板",
-                        shortcut_display
+                        "程序已在后台运行，按 {shortcut_display} 打开剪贴板"
                     ))
                     .show();
             }
@@ -873,8 +1062,7 @@ pub fn run() {
                     .get("auto_check_update")
                     .ok()
                     .flatten()
-                    .map(|v| v != "false")
-                    .unwrap_or(true); // 默认开启
+                    .is_none_or(|v| v != "false"); // 默认开启
                 if auto_check {
                     let app_handle = app.handle().clone();
                     std::thread::spawn(move || {
@@ -913,6 +1101,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::preview::get_app_version,
+            commands::preview::get_build_time,
             commands::data_transfer::get_default_data_path,
             commands::data_transfer::get_original_default_path,
             commands::data_transfer::check_path_has_data,
@@ -935,6 +1124,7 @@ pub fn run() {
             commands::preview::show_text_preview,
             commands::preview::hide_text_preview,
             commands::preview::allocate_text_preview_lease,
+            commands::preview::sync_preview_window_effects,
             commands::preview::open_text_editor_window,
             commands::window::set_window_pinned,
             commands::window::is_window_pinned,
@@ -950,6 +1140,7 @@ pub fn run() {
             commands::preview::is_log_to_file_enabled,
             commands::preview::set_log_to_file,
             commands::preview::get_log_file_path,
+            commands::preview::open_log_file,
             enable_winv_replacement,
             disable_winv_replacement,
             is_winv_replacement_enabled,
@@ -984,12 +1175,16 @@ pub fn run() {
             commands::settings::get_running_apps,
             commands::settings::get_setting,
             commands::settings::set_setting,
+            commands::settings::set_tray_icon_visibility,
+            commands::settings::update_tray_language,
+            commands::settings::take_pending_update_dialog,
             commands::settings::get_all_settings,
             commands::settings::pause_monitor,
             commands::settings::resume_monitor,
             commands::settings::get_monitor_status,
             commands::settings::optimize_database,
             commands::settings::vacuum_database,
+            commands::settings::clear_media_history,
             commands::settings::reset_settings,
             commands::settings::reset_all_data,
             commands::settings::select_folder_for_settings,
@@ -1001,6 +1196,8 @@ pub fn run() {
             commands::settings::get_system_accent_color,
             commands::settings::get_system_fonts,
             commands::file_ops::check_files_exist,
+            commands::file_ops::get_item_file_status,
+            commands::file_ops::batch_get_item_file_status,
             commands::file_ops::show_in_explorer,
             commands::file_ops::paste_as_path,
             commands::file_ops::get_file_details,
@@ -1013,10 +1210,25 @@ pub fn run() {
             commands::groups::update_group_color,
             commands::groups::delete_group,
             commands::groups::move_item_to_group,
+            commands::sync::webdav_enable_plugin,
+            commands::sync::webdav_test_connection,
+            commands::sync::webdav_upload,
+            commands::sync::webdav_download,
+            commands::translate::translate_text,
+            commands::translate::write_text_to_clipboard,
+            commands::translate::get_pending_translate_text,
+            commands::translate::open_translate_result_window,
+            commands::translate::set_translate_window_pinned,
+            commands::translate::is_translate_window_pinned,
+            commands::translate::set_translate_shortcut_recording,
+            commands::translate::update_translate_selection_shortcut,
+            commands::translate::translate_window_ready,
+            commands::settings::get_settings_batch,
         ])
         .run(tauri::generate_context!());
 
-    if let Err(err) = run_result {
-        eprintln!("error while running tauri application: {err}");
+    match run_result {
+        Ok(()) => tracing::info!("ElegantClipboard exited normally"),
+        Err(err) => tracing::error!("ElegantClipboard exited with error: {err}"),
     }
 }

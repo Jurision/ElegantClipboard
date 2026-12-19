@@ -56,12 +56,13 @@
 
 ## 设计理念
 
-**低占用 · 高性能 · 现代化 · 完全本地化离线**
+**低占用 · 高性能 · 现代化 · 隐私优先**
 
 - **低占用** - 托盘常驻，不打扰核心工作流，窗口不抢占焦点，仅可见时启用监控
 - **高性能** - 优化的 LIKE 搜索（兼容 CJK 文本）、虚拟列表处理万级记录、异步图像处理、内容哈希去重
 - **现代化** - Tauri 2.0 + React 19 + Tailwind CSS 4，类型安全，优雅架构
-- **本地化离线** - 数据完全本地存储，无网络请求，无云同步，隐私至上
+- **隐私优先** - 数据默认完全本地存储，可选 WebDAV 自建同步，隐私由用户掌控
+- **多语言界面** - 简体中文 / English / 繁體中文，设置中切换，多窗口实时同步
 
 ## 功能特性
 
@@ -81,7 +82,7 @@
 | 快捷键 | 功能 |
 |--------|------|
 | `↑` / `↓` | 上下选择剪贴板条目 |
-| `←` / `→` | 切换分组标签（全部/文本/图片/文件/收藏） |
+| `←` / `→` | 切换分组标签（全部 / 文本 / 其它） |
 | `Enter` | 粘贴选中条目 |
 | `Shift+Enter` | 以纯文本粘贴选中条目 |
 | `Delete` | 删除选中条目 |
@@ -105,7 +106,7 @@
 | **哈希** | BLAKE3（内容去重） |
 | **锁** | parking_lot（高性能 Mutex/RwLock） |
 | **并行** | rayon（文件检查并行化） |
-| **剪贴板** | clipboard-master + arboard + clipboard-rs |
+| **剪贴板** | clipboard-rs（文本 / HTML / RTF / 图片 / 文件 / 监听） |
 | **窗口特效** | window-vibrancy（Mica/Acrylic/Tabbed） |
 | **键盘模拟** | enigo |
 | **输入监控** | Win32 LL Hook（WH_MOUSE_LL + WH_KEYBOARD_LL，仅窗口可见时启用键盘钩子） |
@@ -139,7 +140,7 @@ scoop install elegantclipboard
 #### 环境要求
 
 - Node.js 18+（推荐 LTS 版本）
-- Rust 1.85+（Rust edition 2024）
+- Rust 1.96+（Rust edition 2024）
 - Windows 10/11
 
 #### 构建步骤
@@ -167,6 +168,10 @@ npm run tauri build -- --target aarch64-pc-windows-msvc
 
 # 代码检查
 npm run lint
+
+# 单元/组件/性能测试
+make test
+# 或：npx vitest run
 ```
 
 说明：
@@ -190,18 +195,19 @@ git push origin v0.5.0
 
 ## 数据存储
 
-默认存储位置（可在设置中修改）：
+数据存储在**可执行文件所在目录**：
 
 | 类型 | 路径 |
-|------|------|
-| 配置文件 | `%LOCALAPPDATA%\ElegantClipboard\config.json` |
-| 数据库 | `<数据目录>\clipboard.db` |
-| 图片缓存 | `<数据目录>\images\` |
+|---|---|
+| 配置文件 | `<安装目录>\config.json` |
+| 数据库 | `<安装目录>\clipboard.db` |
+| 图片缓存 | `<安装目录>\images\` |
+| 日志 | `<安装目录>\app.log` |
+
+可在设置 → 常规 → 数据存储位置修改默认路径，支持数据迁移。
+
+安装版默认使用安装目录，需管理员权限写入；便携版（无 `uninstall.exe`）在 exe 同级目录可正常读写。
 
 ## 许可证
 
 [MIT License](LICENSE)
-
-## 作者
-
-**ASLant** - [@Y-ASLant](https://github.com/Y-ASLant)

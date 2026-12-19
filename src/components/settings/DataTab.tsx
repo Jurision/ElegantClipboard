@@ -1,6 +1,7 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import { Folder16Regular, Open16Regular, ArrowSync16Regular, ArrowDownload16Regular, ArrowUpload16Regular, Delete16Regular, ArrowCounterclockwise16Regular, ArrowClockwise16Regular } from "@fluentui/react-icons";
 import { invoke } from "@tauri-apps/api/core";
+import { SettingsCard, SettingsCardHeader } from "@/components/settings/SettingSection";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -18,7 +19,18 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { useTranslation } from "@/i18n";
 import { logError } from "@/lib/logger";
+
+function isUserCancelled(error: unknown): boolean {
+  const msg = String(error).toLowerCase();
+  return msg.includes("cancel") || msg.includes("取消");
+}
+
+function isErrorMessage(msg: string): boolean {
+  const lower = msg.toLowerCase();
+  return lower.includes("fail") || lower.includes("失败") || lower.includes("error");
+}
 
 export interface DataSettings {
   data_path: string;
@@ -26,6 +38,7 @@ export interface DataSettings {
   max_content_size_kb: number;
   max_image_size_kb: number;
   auto_cleanup_days: number;
+  media_cleanup_days: number;
 }
 
 interface DataTabProps {
@@ -45,6 +58,8 @@ interface DataSizeInfo {
   db_size: number;
   images_size: number;
   images_count: number;
+  staged_size?: number;
+  staged_count?: number;
   total_size: number;
 }
 
@@ -58,14 +73,14 @@ function formatDataSize(bytes: number): string {
 type DedupStrategy = "move_to_top" | "ignore" | "always_new";
 type TextDedupMode = "semantic" | "strict";
 
-const dedupOptions: { value: DedupStrategy; label: string; desc: string }[] = [
-  { value: "move_to_top", label: "置顶已有", desc: "将已有记录更新到最新" },
-  { value: "ignore", label: "忽略", desc: "丢弃重复内容，保留原记录" },
-  { value: "always_new", label: "总是新建", desc: "不去重，允许重复记录" },
+const dedupKeys: { value: DedupStrategy; labelKey: string; descKey: string }[] = [
+  { value: "move_to_top", labelKey: "settings.data.dedupMoveToTop", descKey: "settings.data.dedupMoveToTopDesc" },
+  { value: "ignore", labelKey: "settings.data.dedupIgnore", descKey: "settings.data.dedupIgnoreDesc" },
+  { value: "always_new", labelKey: "settings.data.dedupAlwaysNew", descKey: "settings.data.dedupAlwaysNewDesc" },
 ];
-const textDedupModeOptions: { value: TextDedupMode; label: string; desc: string }[] = [
-  { value: "semantic", label: "语义去重", desc: "忽略空白和格式差异（推荐）" },
-  { value: "strict", label: "严格去重", desc: "内容完全一致才视为重复" },
+const textDedupKeys: { value: TextDedupMode; labelKey: string; descKey: string }[] = [
+  { value: "semantic", labelKey: "settings.data.textDedupSemantic", descKey: "settings.data.textDedupSemanticDesc" },
+  { value: "strict", labelKey: "settings.data.textDedupStrict", descKey: "settings.data.textDedupStrictDesc" },
 ];
 
 interface DedupStrategyCardProps {
@@ -74,24 +89,31 @@ interface DedupStrategyCardProps {
 }
 
 function DedupStrategyCard({ strategy, onChange }: DedupStrategyCardProps) {
+  const { t } = useTranslation();
+  const dedupOptions = useMemo(
+    () => dedupKeys.map((k) => ({ value: k.value, label: t(k.labelKey), desc: t(k.descKey) })),
+    [t],
+  );
   const activeDedupIndex = Math.max(
     0,
     dedupOptions.findIndex((opt) => opt.value === strategy),
   );
 
   return (
-    <div className="rounded-lg border bg-card p-4">
-      <h3 className="text-sm font-medium mb-3">重复内容处理</h3>
-      <p className="text-xs text-muted-foreground mb-4">复制相同内容时的处理方式</p>
+    <SettingsCard>
+      <SettingsCardHeader
+        title={t("settings.data.dedupTitle")}
+        description={t("settings.data.dedupDesc")}
+      />
       <div
         role="radiogroup"
-        aria-label="重复内容处理"
-        className="relative rounded-lg border bg-muted/40 p-1"
+        aria-label={t("settings.data.dedupAria")}
+        className="relative rounded-md border bg-muted-surface-subtle p-1"
       >
         <div className="relative grid grid-cols-3">
           <div
             aria-hidden
-            className="absolute inset-y-0 left-0 w-1/3 rounded-md bg-primary shadow-sm will-change-transform transition-transform duration-200 ease-out"
+            className="absolute inset-y-0 left-0 w-1/3 rounded-md bg-primary elevation-control will-change-transform transition-transform duration-200 ease-out"
             style={{ transform: `translateX(${activeDedupIndex * 100}%)` }}
           />
           {dedupOptions.map((opt) => {
@@ -103,7 +125,7 @@ function DedupStrategyCard({ strategy, onChange }: DedupStrategyCardProps) {
                 role="radio"
                 aria-checked={isActive}
                 onClick={() => { void onChange(opt.value); }}
-                className={`relative z-1 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                className={`relative z-1 rounded-md px-2.5 py-1.5 text-xs font-medium transition-surface ${
                   isActive
                     ? "text-primary-foreground"
                     : "text-foreground/80 hover:text-foreground"
@@ -119,12 +141,17 @@ function DedupStrategyCard({ strategy, onChange }: DedupStrategyCardProps) {
       <p className="text-xs text-muted-foreground mt-2">
         {dedupOptions.find((o) => o.value === strategy)?.desc}
       </p>
-    </div>
+    </SettingsCard>
   );
 }
 
 
 function TextDedupModeCard({ dedupStrategy }: { dedupStrategy: DedupStrategy }) {
+  const { t } = useTranslation();
+  const textDedupModeOptions = useMemo(
+    () => textDedupKeys.map((k) => ({ value: k.value, label: t(k.labelKey), desc: t(k.descKey) })),
+    [t],
+  );
   const [mode, setMode] = useState<TextDedupMode>("semantic");
   const dedupEnabled = dedupStrategy !== "always_new";
   const activeIndex = Math.max(
@@ -151,19 +178,21 @@ function TextDedupModeCard({ dedupStrategy }: { dedupStrategy: DedupStrategy }) 
   };
 
   return (
-    <div className="rounded-lg border bg-card p-4">
-      <h3 className="text-sm font-medium mb-3">文本去重模式</h3>
-      <p className="text-xs text-muted-foreground mb-4">控制文本/HTML/RTF 的重复判断方式</p>
+    <SettingsCard>
+      <SettingsCardHeader
+        title={t("settings.data.textDedupTitle")}
+        description={t("settings.data.textDedupDesc")}
+      />
       <div
         role="radiogroup"
-        aria-label="文本去重模式"
+        aria-label={t("settings.data.textDedupAria")}
         aria-disabled={!dedupEnabled}
-        className={`relative rounded-lg border p-1 ${dedupEnabled ? "bg-muted/40" : "bg-muted/30 opacity-70"}`}
+        className={`relative rounded-md border p-1 ${dedupEnabled ? "bg-muted-surface-subtle" : "bg-muted-surface-faint opacity-70"}`}
       >
         <div className="relative grid grid-cols-2">
           <div
             aria-hidden
-            className={`absolute inset-y-0 left-0 w-1/2 rounded-md shadow-sm will-change-transform transition-transform duration-200 ease-out ${dedupEnabled ? "bg-primary" : "bg-muted-foreground/25"}`}
+            className={`absolute inset-y-0 left-0 w-1/2 rounded-md elevation-control will-change-transform transition-transform duration-200 ease-out ${dedupEnabled ? "bg-primary" : "bg-muted-foreground/25"}`}
             style={{ transform: `translateX(${activeIndex * 100}%)` }}
           />
           {textDedupModeOptions.map((opt) => {
@@ -176,7 +205,7 @@ function TextDedupModeCard({ dedupStrategy }: { dedupStrategy: DedupStrategy }) 
                 aria-checked={isActive}
                 disabled={!dedupEnabled}
                 onClick={() => { if (dedupEnabled) void handleChange(opt.value); }}
-                className={`relative z-1 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                className={`relative z-1 rounded-md px-2.5 py-1.5 text-xs font-medium transition-surface ${
                   !dedupEnabled
                     ? "text-muted-foreground cursor-not-allowed"
                     : isActive
@@ -193,12 +222,21 @@ function TextDedupModeCard({ dedupStrategy }: { dedupStrategy: DedupStrategy }) 
       <p className="text-xs text-muted-foreground mt-2">
         {dedupEnabled
           ? textDedupModeOptions.find((o) => o.value === mode)?.desc
-          : "当前为“总是新建”，文本去重模式不会生效。"}
+          : t("settings.data.textDedupDisabled")}
       </p>
-    </div>
+    </SettingsCard>
   );
 }
+function formatKB(kb: number, fractionDigits = 1, unlimitedLabel: string): string {
+  if (kb === 0) return unlimitedLabel;
+  if (kb >= 1024) return `${(kb / 1024).toFixed(fractionDigits)} MB`;
+  return `${kb} KB`;
+}
+
 export function DataTab({ settings, onSettingsChange }: DataTabProps) {
+  const { t } = useTranslation();
+  const unlimitedLabel = t("common.unlimited");
+  const noAutoCleanupLabel = t("common.noAutoCleanup");
   const [migrationDialogOpen, setMigrationDialogOpen] = useState(false);
   const [pendingPath, setPendingPath] = useState<string | null>(null);
   const [destHasData, setDestHasData] = useState(false);
@@ -223,44 +261,45 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
   const [dedupStrategy, setDedupStrategy] = useState<DedupStrategy>("move_to_top");
 
   // 数据清理
-  type CleanAction = "clear_history" | "reset_settings" | "reset_all";
+  type CleanAction = "clear_media" | "clear_history" | "reset_settings" | "reset_all";
   const [cleanDialogAction, setCleanDialogAction] = useState<CleanAction | null>(null);
   const [cleanLoading, setCleanLoading] = useState(false);
   const [cleanMsg, setCleanMsg] = useState<string | null>(null);
 
-  const cleanActionConfig: Record<CleanAction, {
-    title: string;
-    description: string;
-    warning: string;
-    buttonText: string;
-    command: string;
-    needsRestart: boolean;
-  }> = {
+  const cleanActionConfig = useMemo(() => ({
+    clear_media: {
+      title: t("settings.data.clearMediaDialogTitle"),
+      description: t("settings.data.clearMediaDesc"),
+      warning: t("settings.data.clearMediaDialogWarning"),
+      buttonText: t("settings.data.clearMediaConfirm"),
+      command: "clear_media_history",
+      needsRestart: false,
+    },
     clear_history: {
-      title: "清空剪贴板历史",
-      description: "删除所有剪贴板历史记录",
-      warning: "此操作将删除包括置顶和收藏在内的所有剪贴板记录，且不可恢复。",
-      buttonText: "确认清空",
+      title: t("settings.data.clearHistoryDialogTitle"),
+      description: t("settings.data.clearHistoryDesc"),
+      warning: t("settings.data.clearHistoryDialogWarning"),
+      buttonText: t("settings.data.clearHistoryConfirm"),
       command: "clear_all_history",
       needsRestart: false,
     },
     reset_settings: {
-      title: "恢复默认配置",
-      description: "重置所有设置为默认值，保留数据内容",
-      warning: "此操作将清除所有应用设置并恢复为默认值，剪贴板数据不受影响，应用将重启。",
-      buttonText: "确认恢复",
+      title: t("settings.data.resetSettingsDialogTitle"),
+      description: t("settings.data.resetSettingsDesc"),
+      warning: t("settings.data.resetSettingsDialogWarning"),
+      buttonText: t("settings.data.resetSettingsConfirm"),
       command: "reset_settings",
       needsRestart: true,
     },
     reset_all: {
-      title: "重置所有数据",
-      description: "删除所有数据并恢复默认设置",
-      warning: "此操作将删除所有剪贴板数据、图片文件及所有设置，恢复应用至初始状态，且不可恢复。",
-      buttonText: "确认重置",
+      title: t("settings.data.resetAllDialogTitle"),
+      description: t("settings.data.resetAllDesc"),
+      warning: t("settings.data.resetAllDialogWarning"),
+      buttonText: t("settings.data.resetAllConfirm"),
       command: "reset_all_data",
       needsRestart: true,
     },
-  };
+  }), [t]);
 
   const handleCleanAction = async () => {
     if (!cleanDialogAction) return;
@@ -274,11 +313,11 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
         sessionStorage.removeItem("data-size-cache");
         await invoke("restart_app");
       } else {
-        setCleanMsg("操作成功。");
+        setCleanMsg(t("common.success"));
         await refreshDataSize();
       }
     } catch (error) {
-      setCleanMsg(`操作失败: ${error}`);
+      setCleanMsg(t("common.operationFailed", { error: String(error) }));
     } finally {
       setCleanLoading(false);
     }
@@ -361,7 +400,7 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
       });
       
       if (result.errors.length > 0) {
-        setMigrationError(`迁移完成但有错误: ${result.errors.join(", ")}`);
+        setMigrationError(t("settings.data.migrationErrors", { errors: result.errors.join(", ") }));
       } else {
         // 成功，重启应用
         setMigrationDialogOpen(false);
@@ -369,7 +408,7 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
         await invoke("restart_app");
       }
     } catch (error) {
-      setMigrationError(`迁移失败: ${error}`);
+      setMigrationError(t("settings.data.migrationFailed", { error: String(error) }));
     } finally {
       setMigrating(false);
     }
@@ -387,38 +426,45 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
       // 重启以使用新路径
       await invoke("restart_app");
     } catch (error) {
-      setMigrationError(`设置失败: ${error}`);
+      setMigrationError(t("settings.data.setPathFailed", { error: String(error) }));
     }
   };
 
-  const handleExport = async () => {
+  const [backupMode, setBackupMode] = useState<"import" | "export" | null>(null);
+  const [backupPassword, setBackupPassword] = useState("");
+  const [confirmation, setConfirmation] = useState("");
+  const closeBackup = () => {
+    setBackupMode(null);
+    setBackupPassword("");
+    setConfirmation("");
+  };
+
+  const handleExport = async (password: string) => {
     setExporting(true);
     setExportImportMsg(null);
     try {
-      const msg = await invoke<string>("export_data");
+      const msg = await invoke<string>("export_data", { password });
       setExportImportMsg(msg);
     } catch (error) {
-      const errStr = `${error}`;
-      if (!errStr.includes("取消")) {
-        setExportImportMsg(`导出失败: ${error}`);
+      if (!isUserCancelled(error)) {
+        setExportImportMsg(t("settings.data.exportFailed", { error: String(error) }));
       }
     } finally {
       setExporting(false);
     }
   };
 
-  const handleImport = async () => {
+  const handleImport = async (password: string) => {
     setImporting(true);
     setExportImportMsg(null);
     try {
-      const msg = await invoke<string>("import_data");
+      const msg = await invoke<string>("import_data", { password });
       setExportImportMsg(msg);
       // 导入成功后重启应用
       await invoke("restart_app");
     } catch (error) {
-      const errStr = `${error}`;
-      if (!errStr.includes("取消")) {
-        setExportImportMsg(`导入失败: ${error}`);
+      if (!isUserCancelled(error)) {
+        setExportImportMsg(t("settings.data.importFailed", { error: String(error) }));
       }
     } finally {
       setImporting(false);
@@ -448,57 +494,65 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
 
   return (
     <>
-      <div className="space-y-4">
+      <div className="space-y-3">
         {/* Data Size Card */}
-        <div className="rounded-lg border bg-card p-4">
-          <div className="flex items-center justify-between mb-3">
-            <h3 className="text-sm font-medium">数据统计</h3>
-            <div className="flex items-center gap-2">
-              {dataSizeTime && (
-                <span className="text-xs text-muted-foreground">更新于 {dataSizeTime}</span>
-              )}
-              <Button
-                variant="ghost"
-                size="icon"
-                onClick={refreshDataSize}
-                disabled={dataSizeLoading}
-                className="h-6 w-6"
-              >
-                <ArrowSync16Regular className={`w-3.5 h-3.5 ${dataSizeLoading ? "animate-spin" : ""}`} />
-              </Button>
-            </div>
-          </div>
+        <SettingsCard>
+          <SettingsCardHeader
+            title={t("settings.data.statsTitle")}
+            action={
+              <div className="flex items-center gap-2">
+                {dataSizeTime && (
+                  <span className="text-xs text-muted-foreground">{t("common.updatedAt", { time: dataSizeTime })}</span>
+                )}
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  onClick={refreshDataSize}
+                  disabled={dataSizeLoading}
+                  className="h-6 w-6"
+                >
+                  <ArrowSync16Regular className={`w-3.5 h-3.5 ${dataSizeLoading ? "animate-spin" : ""}`} />
+                </Button>
+              </div>
+            }
+          />
           {dataSize ? (
-            <div className="grid grid-cols-3 gap-3">
-              <div className="text-center p-2 rounded-md bg-muted/50">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="text-center p-2 rounded-md bg-muted-surface">
                 <p className="text-sm font-medium tabular-nums">{formatDataSize(dataSize.total_size)}</p>
-                <p className="text-xs text-muted-foreground">总大小</p>
+                <p className="text-xs text-muted-foreground">{t("settings.data.totalSize")}</p>
               </div>
-              <div className="text-center p-2 rounded-md bg-muted/50">
+              <div className="text-center p-2 rounded-md bg-muted-surface">
                 <p className="text-sm font-medium tabular-nums">{formatDataSize(dataSize.db_size)}</p>
-                <p className="text-xs text-muted-foreground">数据库</p>
+                <p className="text-xs text-muted-foreground">{t("settings.data.database")}</p>
               </div>
-              <div className="text-center p-2 rounded-md bg-muted/50">
+              <div className="text-center p-2 rounded-md bg-muted-surface">
                 <p className="text-sm font-medium tabular-nums">{formatDataSize(dataSize.images_size)}</p>
-                <p className="text-xs text-muted-foreground">图片（{dataSize.images_count} 张）</p>
+                <p className="text-xs text-muted-foreground">{t("common.imagesCount", { count: dataSize.images_count })}</p>
+              </div>
+              <div className="text-center p-2 rounded-md bg-muted-surface">
+                <p className="text-sm font-medium tabular-nums">{formatDataSize(dataSize.staged_size ?? 0)}</p>
+                <p className="text-xs text-muted-foreground">{t("settings.data.stagedCount", { count: dataSize.staged_count ?? 0 })}</p>
               </div>
             </div>
           ) : (
-            <p className="text-xs text-muted-foreground">点击右上角刷新按钮查看数据大小</p>
+            <p className="text-xs text-muted-foreground">{t("settings.data.statsRefreshHint")}</p>
           )}
-        </div>
+        </SettingsCard>
 
         {/* Storage Path Card */}
-        <div className="rounded-lg border bg-card p-4">
-          <h3 className="text-sm font-medium mb-3">数据存储</h3>
-          <p className="text-xs text-muted-foreground mb-4">配置剪贴板数据的存储位置</p>
+        <SettingsCard>
+          <SettingsCardHeader
+            title={t("settings.data.storageTitle")}
+            description={t("settings.data.storageDesc")}
+          />
           <div className="space-y-2">
-            <Label htmlFor="data-path" className="text-xs">存储路径</Label>
+            <Label htmlFor="data-path" className="text-xs">{t("settings.data.storagePath")}</Label>
             <div className="flex gap-2">
               <Input
                 id="data-path"
                 value={settings.data_path}
-                placeholder="加载中..."
+                placeholder={t("settings.data.loadingPath")}
                 readOnly
                 className="flex-1 h-8 text-sm path-text"
               />
@@ -508,7 +562,7 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
                     <Folder16Regular className="w-4 h-4" />
                   </Button>
                 </TooltipTrigger>
-                <TooltipContent>选择文件夹</TooltipContent>
+                <TooltipContent>{t("settings.data.selectFolder")}</TooltipContent>
               </Tooltip>
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -516,65 +570,85 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
                     <Open16Regular className="w-4 h-4" />
                   </Button>
                 </TooltipTrigger>
-                <TooltipContent>打开文件夹</TooltipContent>
+                <TooltipContent>{t("settings.data.openFolder")}</TooltipContent>
               </Tooltip>
             </div>
             <div className="flex items-center justify-between">
               <p className="text-xs text-muted-foreground">
-                修改路径将迁移数据并重启应用
+                {t("settings.data.migrateHint")}
               </p>
               <button
                 onClick={resetToDefault}
                 className="text-xs text-primary hover:underline"
               >
-                恢复默认
+                {t("settings.data.restoreDefault")}
               </button>
             </div>
           </div>
-        </div>
+        </SettingsCard>
 
         {/* Export / Import Card */}
-        <div className="rounded-lg border bg-card p-4">
-          <h3 className="text-sm font-medium mb-3">数据备份</h3>
-          <p className="text-xs text-muted-foreground mb-4">导出或导入剪贴板数据（ZIP 格式）</p>
+        <SettingsCard>
+          <SettingsCardHeader
+            title={t("settings.data.backupTitle")}
+            description={t("settings.data.backupDesc")}
+          />
           <div className="flex gap-2">
             <Button
               variant="outline"
               size="sm"
-              onClick={handleExport}
+              onClick={() => setBackupMode("export")}
               disabled={exporting || importing}
               className="flex-1"
             >
               <ArrowUpload16Regular className="w-4 h-4 mr-1.5" />
-              {exporting ? "导出中..." : "导出数据"}
+              {exporting ? t("settings.data.exporting") : t("settings.data.exportData")}
             </Button>
             <Button
               variant="outline"
               size="sm"
-              onClick={handleImport}
+              onClick={() => setBackupMode("import")}
               disabled={exporting || importing}
               className="flex-1"
             >
               <ArrowDownload16Regular className="w-4 h-4 mr-1.5" />
-              {importing ? "导入中..." : "导入数据"}
+              {importing ? t("settings.data.importing") : t("settings.data.importData")}
             </Button>
           </div>
           {exportImportMsg && (
-            <p className={`text-xs mt-2 ${exportImportMsg.includes("失败") ? "text-destructive" : "text-muted-foreground"}`}>
+            <p className={`text-xs mt-2 ${isErrorMessage(exportImportMsg) ? "text-destructive" : "text-muted-foreground"}`}>
               {exportImportMsg}
             </p>
           )}
-        </div>
+        </SettingsCard>
 
         {/* Data Cleanup Card */}
-        <div className="rounded-lg border bg-card p-4">
-          <h3 className="text-sm font-medium mb-1">数据清理</h3>
-          <p className="text-xs text-muted-foreground mb-4">清理和重置应用数据</p>
+        <SettingsCard>
+          <SettingsCardHeader
+            title={t("settings.data.cleanupTitle")}
+            description={t("settings.data.cleanupDesc")}
+          />
           <div className="space-y-3">
             <div className="flex items-center justify-between gap-4">
               <div className="min-w-0">
-                <p className="text-sm">清空剪贴板历史</p>
-                <p className="text-xs text-muted-foreground">删除所有剪贴板历史记录</p>
+                <p className="text-sm">{t("settings.data.clearMedia")}</p>
+                <p className="text-xs text-muted-foreground">{t("settings.data.clearMediaDesc")}</p>
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                className="shrink-0"
+                onClick={() => { setCleanMsg(null); setCleanDialogAction("clear_media"); }}
+              >
+                <Delete16Regular className="w-4 h-4 mr-1.5" />
+                {t("settings.data.clearMediaBtn")}
+              </Button>
+            </div>
+            <div className="h-px bg-border" />
+            <div className="flex items-center justify-between gap-4">
+              <div className="min-w-0">
+                <p className="text-sm">{t("settings.data.clearHistory")}</p>
+                <p className="text-xs text-muted-foreground">{t("settings.data.clearHistoryDesc")}</p>
               </div>
               <Button
                 variant="destructive"
@@ -583,14 +657,14 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
                 onClick={() => { setCleanMsg(null); setCleanDialogAction("clear_history"); }}
               >
                 <Delete16Regular className="w-4 h-4 mr-1.5" />
-                清空历史
+                {t("settings.data.clearHistoryBtn")}
               </Button>
             </div>
             <div className="h-px bg-border" />
             <div className="flex items-center justify-between gap-4">
               <div className="min-w-0">
-                <p className="text-sm">恢复默认配置</p>
-                <p className="text-xs text-muted-foreground">重置所有设置为默认值，保留数据内容</p>
+                <p className="text-sm">{t("settings.data.resetSettings")}</p>
+                <p className="text-xs text-muted-foreground">{t("settings.data.resetSettingsDesc")}</p>
               </div>
               <Button
                 variant="destructive"
@@ -599,14 +673,14 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
                 onClick={() => { setCleanMsg(null); setCleanDialogAction("reset_settings"); }}
               >
                 <ArrowCounterclockwise16Regular className="w-4 h-4 mr-1.5" />
-                恢复默认
+                {t("settings.data.resetSettingsBtn")}
               </Button>
             </div>
             <div className="h-px bg-border" />
             <div className="flex items-center justify-between gap-4">
               <div className="min-w-0">
-                <p className="text-sm">重置所有数据</p>
-                <p className="text-xs text-muted-foreground">删除所有数据并恢复默认设置</p>
+                <p className="text-sm">{t("settings.data.resetAll")}</p>
+                <p className="text-xs text-muted-foreground">{t("settings.data.resetAllDesc")}</p>
               </div>
               <Button
                 variant="destructive"
@@ -615,32 +689,34 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
                 onClick={() => { setCleanMsg(null); setCleanDialogAction("reset_all"); }}
               >
                 <ArrowClockwise16Regular className="w-4 h-4 mr-1.5" />
-                重置应用
+                {t("settings.data.resetAllBtn")}
               </Button>
             </div>
           </div>
           {cleanMsg && (
-            <p className={`text-xs mt-3 ${cleanMsg.includes("失败") ? "text-destructive" : "text-muted-foreground"}`}>
+            <p className={`text-xs mt-3 ${isErrorMessage(cleanMsg) ? "text-destructive" : "text-muted-foreground"}`}>
               {cleanMsg}
             </p>
           )}
-        </div>
+        </SettingsCard>
 
         {/* Dedup Strategy Card */}
         <DedupStrategyCard strategy={dedupStrategy} onChange={handleDedupStrategyChange} />
         <TextDedupModeCard dedupStrategy={dedupStrategy} />
 
         {/* History Limit Card */}
-        <div className="rounded-lg border bg-card p-4">
-          <h3 className="text-sm font-medium mb-3">历史记录</h3>
-          <p className="text-xs text-muted-foreground mb-4">配置历史记录的存储限制</p>
+        <SettingsCard>
+          <SettingsCardHeader
+            title={t("settings.data.historyTitle")}
+            description={t("settings.data.historyDesc")}
+          />
           
           <div className="space-y-4">
             <div className="space-y-3">
               <div className="flex items-center justify-between">
-                <Label className="text-xs">最大历史记录数</Label>
+                <Label className="text-xs">{t("settings.data.maxHistory")}</Label>
                 <span className="text-xs font-medium tabular-nums">
-                  {settings.max_history_count === 0 ? "无限制" : settings.max_history_count.toLocaleString()}
+                  {settings.max_history_count === 0 ? unlimitedLabel : settings.max_history_count.toLocaleString()}
                 </span>
               </div>
               <Slider
@@ -651,20 +727,15 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
                 step={100}
               />
               <p className="text-xs text-muted-foreground">
-                设为 0 表示无限制
+                {t("settings.data.maxHistoryHint")}
               </p>
             </div>
 
             <div className="space-y-3">
               <div className="flex items-center justify-between">
-                <Label className="text-xs">单条文本最大大小</Label>
+                <Label className="text-xs">{t("settings.data.maxTextSize")}</Label>
                 <span className="text-xs font-medium tabular-nums">
-                  {settings.max_content_size_kb === 0 
-                    ? "无限制"
-                    : settings.max_content_size_kb >= 1024 
-                      ? `${(settings.max_content_size_kb / 1024).toFixed(1)} MB`
-                      : `${settings.max_content_size_kb} KB`
-                  }
+                  {formatKB(settings.max_content_size_kb, 1, unlimitedLabel)}
                 </span>
               </div>
               <Slider
@@ -675,20 +746,15 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
                 step={64}
               />
               <p className="text-xs text-muted-foreground">
-                仅限制文本/HTML/RTF，图片和文件不受此限制，设为 0 表示无限制
+                {t("settings.data.maxTextSizeHint")}
               </p>
             </div>
 
             <div className="space-y-3">
               <div className="flex items-center justify-between">
-                <Label className="text-xs">单张图片最大大小</Label>
+                <Label className="text-xs">{t("settings.data.maxImageSize")}</Label>
                 <span className="text-xs font-medium tabular-nums">
-                  {settings.max_image_size_kb === 0
-                    ? "无限制"
-                    : settings.max_image_size_kb >= 1024
-                      ? `${(settings.max_image_size_kb / 1024).toFixed(0)} MB`
-                      : `${settings.max_image_size_kb} KB`
-                  }
+                  {formatKB(settings.max_image_size_kb, 0, unlimitedLabel)}
                 </span>
               </div>
               <Slider
@@ -699,15 +765,15 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
                 step={1024}
               />
               <p className="text-xs text-muted-foreground">
-                超过该大小的图片不会被记录，可避免从 NAS 等远程位置复制超大图导致卡顿，设为 0 表示无限制
+                {t("settings.data.maxImageSizeHint")}
               </p>
             </div>
 
             <div className="space-y-3">
               <div className="flex items-center justify-between">
-                <Label className="text-xs">自动清理天数</Label>
+                <Label className="text-xs">{t("settings.data.autoCleanup")}</Label>
                 <span className="text-xs font-medium tabular-nums">
-                  {settings.auto_cleanup_days === 0 ? "不自动清理" : `${settings.auto_cleanup_days} 天`}
+                  {settings.auto_cleanup_days === 0 ? noAutoCleanupLabel : t("common.days", { count: settings.auto_cleanup_days })}
                 </span>
               </div>
               <Slider
@@ -718,14 +784,58 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
                 step={5}
               />
               <p className="text-xs text-muted-foreground">
-                自动删除超过指定天数的历史记录，设为 0 表示不自动清理
+                {t("settings.data.autoCleanupHint")}
+              </p>
+            </div>
+
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <Label className="text-xs">{t("settings.data.mediaAutoCleanup")}</Label>
+                <span className="text-xs font-medium tabular-nums">
+                  {settings.media_cleanup_days === 0 ? noAutoCleanupLabel : t("common.days", { count: settings.media_cleanup_days })}
+                </span>
+              </div>
+              <Slider
+                value={[settings.media_cleanup_days]}
+                onValueChange={(value) => onSettingsChange({ ...settings, media_cleanup_days: value[0] })}
+                min={0}
+                max={90}
+                step={1}
+              />
+              <p className="text-xs text-muted-foreground">
+                {t("settings.data.mediaAutoCleanupHint")}
               </p>
             </div>
           </div>
-        </div>
+        </SettingsCard>
       </div>
 
       {/* Data Cleanup Confirmation Dialog */}
+      <Dialog open={backupMode !== null} onOpenChange={(open) => { if (!open) closeBackup(); }}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t(backupMode === "export" ? "settings.data.exportData" : "settings.data.importData")}</DialogTitle>
+            <DialogDescription>{t(backupMode === "export" ? "settings.data.passwordHelp" : "settings.data.restoreHelp")}</DialogDescription>
+          </DialogHeader>
+          <Input type="password" autoComplete="new-password" aria-label={t("settings.data.backupPassword")}
+            placeholder={t("settings.data.backupPassword")} value={backupPassword}
+            onChange={(e) => setBackupPassword(e.target.value)} />
+          {backupMode === "export" && <Input type="password" autoComplete="new-password"
+            aria-label={t("settings.data.confirmPassword")} placeholder={t("settings.data.confirmPassword")}
+            value={confirmation} onChange={(e) => setConfirmation(e.target.value)} />}
+          <DialogFooter>
+            <Button disabled={backupMode === "export" && (Array.from(backupPassword.trim()).length < 12 || backupPassword !== confirmation)}
+              onClick={() => {
+                const action = backupMode === "export" ? handleExport : handleImport;
+                closeBackup();
+                void action(backupPassword);
+              }}>
+              {t(backupMode === "export" ? "settings.data.exportData" : "settings.data.importData")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <Dialog open={cleanDialogAction !== null} onOpenChange={(open) => { if (!open && !cleanLoading) setCleanDialogAction(null); }}>
         <DialogContent className="max-w-md" showCloseButton={false}>
           <DialogHeader>
@@ -745,7 +855,7 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
               onClick={() => setCleanDialogAction(null)}
               disabled={cleanLoading}
             >
-              取消
+              {t("common.cancel")}
             </Button>
             <Button
               variant="destructive"
@@ -753,7 +863,7 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
               disabled={cleanLoading}
             >
               {cleanLoading
-                ? "处理中..."
+                ? t("common.processing")
                 : (cleanDialogAction ? cleanActionConfig[cleanDialogAction].buttonText : "")}
             </Button>
           </DialogFooter>
@@ -764,24 +874,24 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
       <Dialog open={migrationDialogOpen} onOpenChange={setMigrationDialogOpen}>
         <DialogContent className="max-w-md" showCloseButton={false}>
           <DialogHeader>
-            <DialogTitle>{destHasData ? "目标位置已有数据" : "迁移数据"}</DialogTitle>
+            <DialogTitle>{destHasData ? t("settings.data.migrationDestHasData") : t("settings.data.migrationTitle")}</DialogTitle>
             <DialogDescription>
               {destHasData
-                ? "新位置已存在剪贴板数据，请选择保留哪一份数据。"
-                : "是否将现有数据迁移到新位置？"}
+                ? t("settings.data.migrationDestDesc")
+                : t("settings.data.migrationAsk")}
             </DialogDescription>
           </DialogHeader>
           
           <div className="space-y-3 py-2">
             <div className="text-sm">
-              <span className="text-muted-foreground">当前位置：</span>
-              <span className="path-text text-xs block mt-1 p-2 bg-muted rounded">
+              <span className="text-muted-foreground">{t("settings.data.currentPath")}</span>
+              <span className="path-text text-xs block mt-1 p-2 bg-muted rounded-md">
                 {settings.data_path}
               </span>
             </div>
             <div className="text-sm">
-              <span className="text-muted-foreground">新位置：</span>
-              <span className="path-text text-xs block mt-1 p-2 bg-muted rounded">
+              <span className="text-muted-foreground">{t("settings.data.newPath")}</span>
+              <span className="path-text text-xs block mt-1 p-2 bg-muted rounded-md">
                 {pendingPath}
               </span>
             </div>
@@ -797,7 +907,7 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
               onClick={() => setMigrationDialogOpen(false)}
               disabled={migrating}
             >
-              取消
+              {t("common.cancel")}
             </Button>
             {destHasData ? (
               <>
@@ -805,15 +915,15 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
                   variant="ghost"
                   onClick={handleMigrate}
                   disabled={migrating}
-                  className="text-destructive hover:text-destructive hover:bg-destructive/10"
+                  className="text-destructive hover:text-destructive hover:bg-destructive-subtle-hover"
                 >
-                  {migrating ? "覆盖中..." : "保留旧位置数据"}
+                  {migrating ? t("settings.data.overwriting") : t("settings.data.keepOldData")}
                 </Button>
                 <Button
                   onClick={handleSkipMigration}
                   disabled={migrating}
                 >
-                  保留新位置数据
+                  {t("settings.data.keepNewData")}
                 </Button>
               </>
             ) : (
@@ -822,15 +932,15 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
                   variant="ghost"
                   onClick={handleSkipMigration}
                   disabled={migrating}
-                  className="text-destructive hover:text-destructive hover:bg-destructive/10"
+                  className="text-destructive hover:text-destructive hover:bg-destructive-subtle-hover"
                 >
-                  不迁移
+                  {t("settings.data.skipMigration")}
                 </Button>
                 <Button
                   onClick={handleMigrate}
                   disabled={migrating}
                 >
-                  {migrating ? "迁移中..." : "迁移数据"}
+                  {migrating ? t("settings.data.migrating") : t("settings.data.migrateData")}
                 </Button>
               </>
             )}
