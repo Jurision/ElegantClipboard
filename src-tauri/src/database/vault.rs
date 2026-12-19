@@ -698,6 +698,7 @@ mod tests {
         assert!(
             !archive
                 .file_names()
+                .map(|name| name.unwrap())
                 .any(|s| s.contains("dpapi") || s.contains("clipboard.db"))
         );
     }

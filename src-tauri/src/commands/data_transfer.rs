@@ -234,7 +234,10 @@ pub async fn import_data(app: tauri::AppHandle, password: String) -> Result<Stri
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let name = entry.name().to_string();
+        let name = entry
+            .name()
+            .map_err(|_| "无法读取 ZIP 文件名")?
+            .into_owned();
 
         let Some(rel_path) = sanitize_zip_relative_path(&name) else {
             tracing::warn!("Skipping unsafe zip entry path: {name}");
