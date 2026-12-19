@@ -57,84 +57,6 @@ fn sanitize_zip_relative_path(name: &str) -> Option<std::path::PathBuf> {
     Some(clean)
 }
 
-pub(crate) fn apply_pending_import(db_path: &std::path::Path) {
-    use std::fs;
-
-    let staging = db_path.with_extension("db.import");
-    if !staging.exists() {
-        return;
-    }
-
-    tracing::info!("Detected pending import: {:?}", staging);
-    std::thread::sleep(std::time::Duration::from_millis(500));
-
-    let Some(db_dir) = db_path.parent() else {
-        return;
-    };
-
-    // 原子替换：先备份原库 → rename staging → 失败则回滚
-    let backup = db_dir.join("clipboard.db.bak");
-    let backup_wal = db_dir.join("clipboard.db.bak-wal");
-    let backup_shm = db_dir.join("clipboard.db.bak-shm");
-
-    for attempt in 1..=10 {
-        // 1. 将原库 rename 到 backup（原子操作，不会丢数据）
-        let mut backed_up = true;
-        for (src_ext, dst_ext) in &[("", ".bak"), ("-wal", ".bak-wal"), ("-shm", ".bak-shm")] {
-            let src = db_dir.join(format!("clipboard.db{src_ext}"));
-            let dst = db_dir.join(format!("clipboard.db{dst_ext}"));
-            if src.exists() && fs::rename(&src, &dst).is_err() {
-                backed_up = false;
-                break;
-            }
-        }
-
-        if !backed_up {
-            // 备份失败，回滚已备份的文件
-            for (src_ext, dst_ext) in &[("", ".bak"), ("-wal", ".bak-wal"), ("-shm", ".bak-shm")] {
-                let src = db_dir.join(format!("clipboard.db{dst_ext}"));
-                let dst = db_dir.join(format!("clipboard.db{src_ext}"));
-                let _ = fs::rename(&src, &dst);
-            }
-            if attempt < 10 {
-                std::thread::sleep(std::time::Duration::from_millis(500));
-            }
-            continue;
-        }
-
-        // 2. rename staging 到 db_path
-        if fs::rename(&staging, db_path).is_ok() {
-            tracing::info!("Import staging applied (attempt {attempt})");
-            // 成功，删除 backup
-            let _ = fs::remove_file(&backup);
-            let _ = fs::remove_file(&backup_wal);
-            let _ = fs::remove_file(&backup_shm);
-            return;
-        }
-
-        // 3. rename 失败，回滚原库
-        tracing::warn!("Rename staging failed (attempt {attempt}), rolling back");
-        for (src_ext, dst_ext) in &[("", ".bak"), ("-wal", ".bak-wal"), ("-shm", ".bak-shm")] {
-            let src = db_dir.join(format!("clipboard.db{dst_ext}"));
-            let dst = db_dir.join(format!("clipboard.db{src_ext}"));
-            let _ = fs::rename(&src, &dst);
-        }
-
-        if attempt < 10 {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-    }
-
-    // 所有尝试都失败，尝试 copy fallback（原库已回滚，不会丢失）
-    tracing::error!("Rename failed after 10 attempts, trying copy fallback");
-    if fs::copy(&staging, db_path).is_ok() {
-        let _ = fs::remove_file(&staging);
-        tracing::info!("Import applied via copy fallback");
-    } else {
-        tracing::error!("Import staging completely failed, original database preserved");
-    }
-}
-
 #[tauri::command]
 pub fn get_default_data_path() -> String {
     let config = AppConfig::load();
@@ -160,7 +82,7 @@ pub fn cleanup_data_at_path(path: String) -> Result<(), String> {
     use std::fs;
     let p = std::path::PathBuf::from(&path);
 
-    for ext in &["", "-wal", "-shm"] {
+    for ext in &["", "-wal", "-shm", ".dpapi"] {
         let db_file = p.join(format!("clipboard.db{ext}"));
         if db_file.exists() {
             fs::remove_file(&db_file).map_err(|e| format!("删除 {db_file:?} 失败: {e}"))?;
@@ -211,6 +133,7 @@ pub fn migrate_data_to_path(new_path: String) -> Result<config::MigrationResult,
 #[tauri::command]
 pub async fn export_data(
     app: tauri::AppHandle,
+    password: String,
     state: tauri::State<'_, std::sync::Arc<AppState>>,
 ) -> Result<String, String> {
     use std::fs::{self, File};
@@ -222,18 +145,12 @@ pub async fn export_data(
     let config = AppConfig::load();
     let data_dir = config.get_data_dir();
 
-    let export_db = data_dir.join("clipboard.db.export");
+    let password = zeroize::Zeroizing::new(password);
+    let key = database::vault::portable(&password)?;
+    let export_db = database::vault::Scratch(database::vault::temp(&config.get_db_path()));
     {
-        let src_conn = state.db.write_connection();
-        let src_conn = src_conn.lock();
-        let _ = fs::remove_file(&export_db);
-        let mut dst_conn =
-            rusqlite::Connection::open(&export_db).map_err(|e| format!("创建备份文件失败: {e}"))?;
-        let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)
-            .map_err(|e| format!("初始化备份失败: {e}"))?;
-        backup
-            .run_to_completion(100, std::time::Duration::from_millis(0), None)
-            .map_err(|e| format!("执行备份失败: {e}"))?;
+        let conn = state.db.write_connection();
+        database::vault::export(&conn.lock(), &export_db.0, &key)?;
     }
 
     let timestamp = chrono_timestamp();
@@ -249,7 +166,6 @@ pub async fn export_data(
     let dest_path = if let Some(p) = dest {
         p.to_string()
     } else {
-        let _ = fs::remove_file(&export_db);
         return Err("用户取消了导出".to_string());
     };
 
@@ -259,9 +175,8 @@ pub async fn export_data(
 
     zip.start_file("clipboard.db", options)
         .map_err(|e| e.to_string())?;
-    zip.write_all(&fs::read(&export_db).map_err(|e| format!("读取数据库副本失败: {e}"))?)
+    zip.write_all(&fs::read(&export_db.0).map_err(|e| format!("读取数据库副本失败: {e}"))?)
         .map_err(|e| e.to_string())?;
-    let _ = fs::remove_file(&export_db);
 
     add_dir_to_zip(&mut zip, &data_dir.join("images"), "images", options)?;
 
@@ -276,7 +191,7 @@ pub async fn export_data(
 }
 
 #[tauri::command]
-pub async fn import_data(app: tauri::AppHandle) -> Result<String, String> {
+pub async fn import_data(app: tauri::AppHandle, password: String) -> Result<String, String> {
     use std::fs::{self, File};
     use std::io::Read;
     use tauri_plugin_dialog::DialogExt;
@@ -299,18 +214,23 @@ pub async fn import_data(app: tauri::AppHandle) -> Result<String, String> {
     let file = File::open(&src_path).map_err(|e| format!("打开文件失败: {e}"))?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("无效的 ZIP 文件: {e}"))?;
 
-    let has_db = (0..archive.len()).any(|i| {
-        archive
-            .by_index(i)
-            .is_ok_and(|f| f.name() == "clipboard.db")
-    });
-    if !has_db {
-        return Err("ZIP 文件中未找到 clipboard.db，不是有效的备份文件".to_string());
+    let password = zeroize::Zeroizing::new(password);
+    let db_path = config.get_db_path();
+    let staging = db_path.with_added_extension("import");
+    if staging.exists() {
+        return Err("已有待导入的备份，请先重启".into());
     }
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    archive
+        .by_name("clipboard.db")
+        .map_err(|_| "缺少 clipboard.db")?
+        .read_to_end(&mut bytes)
+        .map_err(|_| "无法读取备份")?;
+    let pending = database::vault::from_archive(&db_path, bytes, &password)?;
 
     fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
 
-    let mut files_extracted = 0u32;
+    let mut files_extracted = 1u32;
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
@@ -321,16 +241,15 @@ pub async fn import_data(app: tauri::AppHandle) -> Result<String, String> {
             continue;
         };
 
-        // 跳过临时数据库文件，仅导入 clipboard.db 和资产目录
-        if rel_path.ends_with("clipboard.db-wal") || rel_path.ends_with("clipboard.db-shm") {
+        // Only extract media. In particular, never overwrite the DB, key or app from an archive.
+        if !["images", "icons", "staged"]
+            .iter()
+            .any(|dir| rel_path.starts_with(dir))
+            || name.contains(':')
+        {
             continue;
         }
-        let out_path = if rel_path == std::path::Path::new("clipboard.db") {
-            data_dir.join("clipboard.db.import")
-        } else {
-            data_dir.join(&rel_path)
-        };
-
+        let out_path = data_dir.join(&rel_path);
         if entry.is_dir() {
             fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
         } else {
@@ -344,6 +263,7 @@ pub async fn import_data(app: tauri::AppHandle) -> Result<String, String> {
         }
     }
 
+    fs::rename(&pending.0, &staging).map_err(|_| "无法暂存已校验的数据库")?;
     Ok(format!(
         "导入成功，共恢复 {files_extracted} 个文件，应用即将重启"
     ))

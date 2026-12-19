@@ -206,15 +206,14 @@ pub async fn clear_media_history(
     crate::clipboard::cleanup_deleted_assets(&image_paths, &file_payloads);
 
     let data_dir = crate::config::AppConfig::load().get_data_dir();
-    let (orphan_imgs, orphan_staged) = crate::clipboard::cleanup_orphan_assets(&state.db, &data_dir);
+    let (orphan_imgs, orphan_staged) =
+        crate::clipboard::cleanup_orphan_assets(&state.db, &data_dir);
     state.db.vacuum().ok();
 
     let _ = app.emit("clipboard-updated", 0i64);
     info!(
         deleted_items = deleted,
-        orphan_imgs,
-        orphan_staged,
-        "Cleared media/file cache while preserving text history"
+        orphan_imgs, orphan_staged, "Cleared media/file cache while preserving text history"
     );
     Ok(deleted)
 }

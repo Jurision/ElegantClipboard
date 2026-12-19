@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 /// 日志文件大小上限：10 MB
 pub const DEFAULT_LOG_MAX_SIZE: u64 = 10 * 1024 * 1024;
@@ -132,26 +132,9 @@ pub fn migrate_data(old_path: &PathBuf, new_path: &PathBuf) -> Result<MigrationR
     let old_db = old_path.join("clipboard.db");
     let new_db = new_path.join("clipboard.db");
     if old_db.exists() {
-        // 复制数据库相关文件（db, db-wal, db-shm）
-        for ext in &["", "-wal", "-shm"] {
-            let old_file = old_path.join(format!("clipboard.db{ext}"));
-            let new_file = new_path.join(format!("clipboard.db{ext}"));
-            if old_file.exists() {
-                match fs::copy(&old_file, &new_file) {
-                    Ok(bytes) => {
-                        info!("Copied {:?} ({} bytes)", old_file, bytes);
-                        result.files_copied += 1;
-                        result.bytes_copied += bytes;
-                    }
-                    Err(e) => {
-                        error!("Failed to copy {:?}: {}", old_file, e);
-                        result
-                            .errors
-                            .push(format!("Failed to copy {old_file:?}: {e}"));
-                    }
-                }
-            }
-        }
+        let bytes = crate::database::vault::migrate_to(&old_db, &new_db)?;
+        result.bytes_copied += bytes;
+        result.files_copied += 2;
         result.db_migrated = new_db.exists();
     }
 

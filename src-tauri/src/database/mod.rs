@@ -1,5 +1,6 @@
 mod repository;
 mod schema;
+pub(crate) mod vault;
 
 pub use repository::*;
 pub use schema::*;
@@ -24,13 +25,14 @@ impl Database {
             std::fs::create_dir_all(parent).ok();
         }
 
-        let write_conn = Connection::open(&db_path)?;
+        let fail = |e: String| rusqlite::Error::ToSqlConversionFailure(e.into());
+        let key = vault::prepare(&db_path).map_err(fail)?;
+        let write_conn =
+            vault::open(&db_path, &key, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(fail)?;
         Self::configure_connection(&write_conn, false)?;
 
-        let read_conn = Connection::open_with_flags(
-            &db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        let read_conn =
+            vault::open(&db_path, &key, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(fail)?;
         Self::configure_connection(&read_conn, true)?;
 
         info!("Database opened at {:?}", db_path);
@@ -52,7 +54,7 @@ impl Database {
                 "PRAGMA query_only = ON;
                  PRAGMA cache_size = -32000;
                  PRAGMA temp_store = MEMORY;
-                 PRAGMA mmap_size = 268435456;",
+                 PRAGMA mmap_size = 0;",
             )?;
         } else {
             conn.execute_batch(
@@ -60,7 +62,7 @@ impl Database {
                  PRAGMA synchronous = NORMAL;
                  PRAGMA cache_size = -64000;
                  PRAGMA temp_store = MEMORY;
-                 PRAGMA mmap_size = 268435456;
+                 PRAGMA mmap_size = 0;
                  PRAGMA foreign_keys = ON;",
             )?;
         }

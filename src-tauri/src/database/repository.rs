@@ -858,15 +858,6 @@ impl ClipboardRepository {
         Ok(deleted as i64)
     }
 
-    /// 删除 N 天前的非置顶/非收藏条目（按分组），返回 (删除数, 图片路径, file_payload)
-    pub fn delete_older_than(
-        &self,
-        days: i64,
-        group_id: Option<i64>,
-    ) -> Result<(i64, Vec<String>, Vec<String>), rusqlite::Error> {
-        self.delete_older_than_by_type(days, group_id, None)
-    }
-
     /// 按内容类型删除 N 天前的非置顶/非收藏条目（按分组），返回 (删除数, 图片路径, file_payload)
     pub fn delete_older_than_by_type(
         &self,

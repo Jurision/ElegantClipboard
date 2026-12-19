@@ -483,7 +483,10 @@ mod tests {
         };
         let payload = build_payload(&capture, &staged_dir, 0);
         assert_eq!(payload.staged.len(), 1);
-        assert_eq!(payload.staged[0].original, doc.to_string_lossy().to_string());
+        assert_eq!(
+            payload.staged[0].original,
+            doc.to_string_lossy().to_string()
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

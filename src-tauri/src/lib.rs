@@ -813,7 +813,7 @@ pub fn run() {
             let db_path = config.get_db_path();
             let images_path = config.get_images_path();
 
-            commands::data_transfer::apply_pending_import(&db_path);
+            database::vault::apply_import(&db_path)?;
 
             let db = Database::new(db_path).map_err(|e| {
                 tracing::error!("Database initialization failed: {}", e);

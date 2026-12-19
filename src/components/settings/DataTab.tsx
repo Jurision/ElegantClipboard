@@ -430,11 +430,20 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
     }
   };
 
-  const handleExport = async () => {
+  const [backupMode, setBackupMode] = useState<"import" | "export" | null>(null);
+  const [backupPassword, setBackupPassword] = useState("");
+  const [confirmation, setConfirmation] = useState("");
+  const closeBackup = () => {
+    setBackupMode(null);
+    setBackupPassword("");
+    setConfirmation("");
+  };
+
+  const handleExport = async (password: string) => {
     setExporting(true);
     setExportImportMsg(null);
     try {
-      const msg = await invoke<string>("export_data");
+      const msg = await invoke<string>("export_data", { password });
       setExportImportMsg(msg);
     } catch (error) {
       if (!isUserCancelled(error)) {
@@ -445,11 +454,11 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
     }
   };
 
-  const handleImport = async () => {
+  const handleImport = async (password: string) => {
     setImporting(true);
     setExportImportMsg(null);
     try {
-      const msg = await invoke<string>("import_data");
+      const msg = await invoke<string>("import_data", { password });
       setExportImportMsg(msg);
       // 导入成功后重启应用
       await invoke("restart_app");
@@ -588,7 +597,7 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
             <Button
               variant="outline"
               size="sm"
-              onClick={handleExport}
+              onClick={() => setBackupMode("export")}
               disabled={exporting || importing}
               className="flex-1"
             >
@@ -598,7 +607,7 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
             <Button
               variant="outline"
               size="sm"
-              onClick={handleImport}
+              onClick={() => setBackupMode("import")}
               disabled={exporting || importing}
               className="flex-1"
             >
@@ -802,6 +811,31 @@ export function DataTab({ settings, onSettingsChange }: DataTabProps) {
       </div>
 
       {/* Data Cleanup Confirmation Dialog */}
+      <Dialog open={backupMode !== null} onOpenChange={(open) => { if (!open) closeBackup(); }}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t(backupMode === "export" ? "settings.data.exportData" : "settings.data.importData")}</DialogTitle>
+            <DialogDescription>{t(backupMode === "export" ? "settings.data.passwordHelp" : "settings.data.restoreHelp")}</DialogDescription>
+          </DialogHeader>
+          <Input type="password" autoComplete="new-password" aria-label={t("settings.data.backupPassword")}
+            placeholder={t("settings.data.backupPassword")} value={backupPassword}
+            onChange={(e) => setBackupPassword(e.target.value)} />
+          {backupMode === "export" && <Input type="password" autoComplete="new-password"
+            aria-label={t("settings.data.confirmPassword")} placeholder={t("settings.data.confirmPassword")}
+            value={confirmation} onChange={(e) => setConfirmation(e.target.value)} />}
+          <DialogFooter>
+            <Button disabled={backupMode === "export" && (Array.from(backupPassword.trim()).length < 12 || backupPassword !== confirmation)}
+              onClick={() => {
+                const action = backupMode === "export" ? handleExport : handleImport;
+                closeBackup();
+                void action(backupPassword);
+              }}>
+              {t(backupMode === "export" ? "settings.data.exportData" : "settings.data.importData")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <Dialog open={cleanDialogAction !== null} onOpenChange={(open) => { if (!open && !cleanLoading) setCleanDialogAction(null); }}>
         <DialogContent className="max-w-md" showCloseButton={false}>
           <DialogHeader>

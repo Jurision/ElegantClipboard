@@ -38,7 +38,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # Database
-rusqlite = { version = "0.38", features = ["bundled", "backup"] }
+rusqlite = { version = "0.38", features = ["bundled-sqlcipher-vendored-openssl", "serialize"] }
+getrandom = "0.3"
+zeroize = "1.9"
 
 # Async runtime (only the features Tauri commands actually need)
 tokio = { version = "1", features = ["rt", "time"] }
@@ -92,6 +94,7 @@ windows = { version = "0.61", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Accessibility",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_System_Threading",
     "Win32_System_Com",
     "Win32_System_TaskScheduler",
