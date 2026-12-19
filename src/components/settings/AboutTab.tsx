@@ -67,7 +67,7 @@ export function AboutTab() {
             </div>
             <button
               onClick={() =>
-                openUrl("https://github.com/Y-ASLant/ElegantClipboard")
+                openUrl("https://github.com/Jurision/ElegantClipboard")
               }
               className="text-sm font-medium text-primary hover:underline"
             >
@@ -82,7 +82,7 @@ export function AboutTab() {
             <button
               onClick={() =>
                 openUrl(
-                  "https://github.com/Y-ASLant/ElegantClipboard/issues",
+                  "https://github.com/Jurision/ElegantClipboard/issues",
                 )
               }
               className="text-sm font-medium text-primary hover:underline"
