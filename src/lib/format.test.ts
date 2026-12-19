@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { t } from "@/i18n";
+import { t, useLocaleStore } from "@/i18n";
 import {
   formatTime,
   formatCharCount,
@@ -83,6 +83,22 @@ describe("formatCharCount", () => {
     expect(formatCharCount(1234)).toBe(
       t("format.charCount", { count: (1234).toLocaleString("zh-CN") }),
     );
+  });
+
+  it("keeps the current language when reusing number formatters", () => {
+    const previous = useLocaleStore.getState().locale;
+    try {
+      for (const locale of ["en", "zh-TW", "zh-CN"] as const) {
+        useLocaleStore.setState({ locale });
+        for (const count of [1, 1234, 9999]) {
+          expect(formatCharCount(count)).toBe(
+            t("format.charCount", { count: count.toLocaleString(locale === "en" ? "en-US" : locale) }),
+          );
+        }
+      }
+    } finally {
+      useLocaleStore.setState({ locale: previous });
+    }
   });
 
   it("formats large counts in 万", () => {

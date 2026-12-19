@@ -55,13 +55,21 @@ function formatRelativeTime(date: Date): string {
   return t("format.relativeYearsAgo", { count: Math.floor(diffMonth / 12) });
 }
 
+// Cache only locale rules, never clipboard content. Number.toLocaleString would
+// construct the same formatter for every visible card in a long list.
+let charFormatter: { locale: string; format: Intl.NumberFormat } | undefined;
+
 export function formatCharCount(count: number | null): string {
   if (!count) return t("format.charCountZero");
   const locale = getLocale();
   const localeTag = locale === "en" ? "en-US" : locale;
-  return count >= 10000
-    ? t("format.charCountTenThousands", { count: (count / 10000).toFixed(1) })
-    : t("format.charCount", { count: count.toLocaleString(localeTag) });
+  if (count >= 10000) {
+    return t("format.charCountTenThousands", { count: (count / 10000).toFixed(1) });
+  }
+  if (charFormatter?.locale !== localeTag) {
+    charFormatter = { locale: localeTag, format: new Intl.NumberFormat(localeTag) };
+  }
+  return t("format.charCount", { count: charFormatter.format.format(count) });
 }
 
 export function formatSize(bytes: number): string {
