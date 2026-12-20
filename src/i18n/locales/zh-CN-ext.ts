@@ -205,7 +205,7 @@ export const extended = {
       restoreDefault: "恢复默认",
       backupPassword: "备份密码",
       confirmPassword: "再次输入备份密码",
-      passwordHelp: "设置至少 12 个字符的密码。换电脑恢复时需要这个密码，无法找回。密码仅保护数据库，ZIP 中的图片和附件仍可直接读取。",
+      passwordHelp: "设置至少 12 个字符的密码。换电脑恢复时需要这个密码，无法找回。密码同时保护历史记录、图片、图标和暂存附件。请使用新版本恢复。",
       restoreHelp: "请输入导出时的备份密码。旧版未加密 ZIP 请留空。恢复会替换当前历史。",
       backupTitle: "数据备份",
       backupDesc: "导出或导入剪贴板数据（ZIP 格式）",
