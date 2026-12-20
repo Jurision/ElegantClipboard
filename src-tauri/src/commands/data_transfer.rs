@@ -7,31 +7,11 @@ fn chrono_timestamp() -> String {
     chrono::Local::now().format("%Y%m%d_%H%M%S").to_string()
 }
 
-fn add_dir_to_zip(
-    zip: &mut zip::ZipWriter<std::fs::File>,
-    dir: &std::path::Path,
-    prefix: &str,
-    options: zip::write::SimpleFileOptions,
-) -> Result<(), String> {
-    use std::io::Write;
+#[path = "backup_media.rs"]
+mod backup_media;
+use sha2::{Digest, Sha256};
 
-    if !dir.exists() || !dir.is_dir() {
-        return Ok(());
-    }
-
-    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
-        let path = entry.path();
-        if path.is_file() {
-            let name = format!("{}/{}", prefix, entry.file_name().to_string_lossy());
-            zip.start_file(&name, options).map_err(|e| e.to_string())?;
-            let buf = std::fs::read(&path).map_err(|e| format!("读取 {path:?} 失败: {e}"))?;
-            zip.write_all(&buf).map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
-}
-
-/// 检测并应用待导入的 staging 数据库文件（clipboard.db.import → clipboard.db）。
+/// Reject archive paths outside the configured data root.
 fn sanitize_zip_relative_path(name: &str) -> Option<std::path::PathBuf> {
     use std::path::{Component, Path, PathBuf};
 
@@ -169,22 +149,36 @@ pub async fn export_data(
         return Err("用户取消了导出".to_string());
     };
 
-    let file = File::create(&dest_path).map_err(|e| format!("创建文件失败: {e}"))?;
+    let history = fs::read(&export_db.0).map_err(|_| "无法读取数据库副本")?;
+    let media = backup_media::package(&data_dir, &key, &Sha256::digest(&history))?;
+    let destination = std::path::Path::new(&dest_path);
+    if !destination
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+    {
+        return Err("请选择 ZIP 文件".into());
+    }
+    let tmp = database::vault::Scratch(database::vault::temp(destination));
+    let file = File::create_new(&tmp.0).map_err(|e| format!("创建文件失败: {e}"))?;
     let mut zip = ZipWriter::new(file);
-    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-
-    zip.start_file("clipboard.db", options)
+    let options = SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .large_file(true);
+    zip.start_file("history-v2.db", options)
         .map_err(|e| e.to_string())?;
-    zip.write_all(&fs::read(&export_db.0).map_err(|e| format!("读取数据库副本失败: {e}"))?)
+    zip.write_all(&history).map_err(|e| e.to_string())?;
+    zip.start_file("media-v2.db", options)
         .map_err(|e| e.to_string())?;
+    std::io::copy(
+        &mut File::open(&media.0).map_err(|e| e.to_string())?,
+        &mut zip,
+    )
+    .map_err(|e| e.to_string())?;
 
-    add_dir_to_zip(&mut zip, &data_dir.join("images"), "images", options)?;
-
-    add_dir_to_zip(&mut zip, &data_dir.join("icons"), "icons", options)?;
-
-    add_dir_to_zip(&mut zip, &data_dir.join("staged"), "staged", options)?;
-
-    zip.finish().map_err(|e| e.to_string())?;
+    let written = zip.finish().map_err(|e| e.to_string())?;
+    written.sync_all().map_err(|e| e.to_string())?;
+    drop(written);
+    fs::rename(&tmp.0, destination).map_err(|_| "无法保存 ZIP，请检查目标文件是否正被占用")?;
 
     let size = fs::metadata(&dest_path).map_or(0, |m| m.len());
     Ok(format!("导出成功 ({})", format_size(size)))
@@ -221,47 +215,74 @@ pub async fn import_data(app: tauri::AppHandle, password: String) -> Result<Stri
         return Err("已有待导入的备份，请先重启".into());
     }
     let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    let protected = archive
+        .file_names()
+        .any(|n| n.is_ok_and(|s| s == "history-v2.db"));
     archive
-        .by_name("clipboard.db")
+        .by_name(if protected {
+            "history-v2.db"
+        } else {
+            "clipboard.db"
+        })
         .map_err(|_| "缺少 clipboard.db")?
         .read_to_end(&mut bytes)
         .map_err(|_| "无法读取备份")?;
+    let hash = Sha256::digest(&bytes);
     let pending = database::vault::from_archive(&db_path, bytes, &password)?;
 
     fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
 
     let mut files_extracted = 1u32;
 
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let name = entry
-            .name()
-            .map_err(|_| "无法读取 ZIP 文件名")?
-            .into_owned();
-
-        let Some(rel_path) = sanitize_zip_relative_path(&name) else {
-            tracing::warn!("Skipping unsafe zip entry path: {name}");
-            continue;
-        };
-
-        // Only extract media. In particular, never overwrite the DB, key or app from an archive.
-        if !["images", "icons", "staged"]
-            .iter()
-            .any(|dir| rel_path.starts_with(dir))
-            || name.contains(':')
-        {
-            continue;
+    if protected {
+        if archive.len() != 2 {
+            return Err("备份内容不完整".into());
         }
-        let out_path = data_dir.join(&rel_path);
-        if entry.is_dir() {
-            fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
-        } else {
+        let media = archive
+            .by_name("media-v2.db")
+            .map_err(|_| "缺少受保护的附件")?;
+        if media.compression() != zip::CompressionMethod::Stored {
+            return Err("附件备份格式无效".into());
+        }
+        files_extracted += backup_media::restore(
+            &data_dir,
+            &database::vault::portable(&password)?,
+            &hash,
+            media,
+        )?;
+    } else {
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+            let name = entry
+                .name()
+                .map_err(|_| "无法读取 ZIP 文件名")?
+                .into_owned();
+
+            let Some(rel_path) = sanitize_zip_relative_path(&name) else {
+                tracing::warn!("Skipping unsafe zip entry path: {name}");
+                continue;
+            };
+
+            // Only extract media. In particular, never overwrite the DB, key or app from an archive.
+            if !["images", "icons", "staged"]
+                .iter()
+                .any(|dir| rel_path.starts_with(dir))
+                || name.contains(':')
+            {
+                continue;
+            }
+            if entry.is_dir() {
+                continue;
+            }
+            let out_path = backup_media::destination(&data_dir, &name)?;
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            let mut buf = Vec::new();
-            entry.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-            fs::write(&out_path, &buf).map_err(|e| format!("写入 {name} 失败: {e}"))?;
+            let tmp = database::vault::Scratch(database::vault::temp(&out_path));
+            let mut file = File::create_new(&tmp.0).map_err(|e| e.to_string())?;
+            std::io::copy(&mut entry, &mut file).map_err(|e| e.to_string())?;
+            drop(file);
+            backup_media::publish(&tmp.0, &out_path)?;
             files_extracted += 1;
         }
     }
