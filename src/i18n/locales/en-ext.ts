@@ -205,7 +205,7 @@ export const extended = {
       restoreDefault: "Restore default",
       backupPassword: "Backup password",
       confirmPassword: "Repeat password",
-      passwordHelp: "Use at least 12 characters. You need this password to restore on another PC. It cannot be recovered. Only the database is encrypted. Images and attachments in the ZIP remain readable.",
+      passwordHelp: "Use at least 12 characters. You need this password to restore on another PC. It cannot be recovered. The password protects history, images, icons and staged attachments. Restore with the new version.",
       restoreHelp: "Enter the backup password. Leave blank for legacy unencrypted archives. Restoring replaces current history.",
       backupTitle: "Backup",
       backupDesc: "Export or import clipboard data (ZIP)",
