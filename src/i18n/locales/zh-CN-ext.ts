@@ -49,6 +49,12 @@ export const extended = {
     invalid: "(已失效)",
   },
   textEditor: {
+    undo: "撤销",
+    autoSaved: "已自动保存",
+    failed: "保存失败，请检查记录后重试",
+    emptyEdit: "留空会恢复原文",
+    unavailable: "无法读取原文",
+    undoFailed: "记录已变更，未能撤销",
     title: "编辑文本",
     unsaved: "● 未保存",
     noContent: "无内容",

@@ -90,6 +90,8 @@ impl Default for NewClipboardItem {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QueryOptions {
     pub search: Option<String>,
+    pub source: Option<String>,
+    pub period: Option<String>,
     pub content_type: Option<String>,
     pub pinned_only: bool,
     pub favorite_only: bool,
@@ -510,9 +512,23 @@ impl ClipboardRepository {
         let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
 
         // LIKE 搜索（支持中文，匹配全文任意位置）
-        if let Some(ref search) = options.search
-            && !search.is_empty()
-        {
+        if let Some(name) = options.source.as_ref().filter(|s| !s.is_empty()) {
+            conditions.push("source_app_name = ?".into());
+            params_vec.push(Box::new(name.clone()));
+        }
+        match options.period.as_deref() {
+            Some("today") => conditions.push("created_at >= date('now','localtime')".into()),
+            Some("yesterday") => conditions.push("created_at >= date('now','localtime','-1 day') AND created_at < date('now','localtime')".into()),
+            Some("week") => conditions.push("created_at >= date('now','localtime','-6 days')".into()),
+            _=>{}
+        }
+        let input = options.search.as_deref().unwrap_or_default().trim();
+        let mut terms: Vec<_> = input.split_whitespace().take(65).collect();
+        // Treat a pasted paragraph as a phrase instead of building an unbounded SQL expression.
+        if terms.len() > 64 {
+            terms = vec![input];
+        }
+        for search in terms {
             conditions.push(
                 "(text_content LIKE ? ESCAPE '\\' OR file_paths LIKE ? ESCAPE '\\')".to_string(),
             );
@@ -631,8 +647,7 @@ impl ClipboardRepository {
         let mut stmt = conn.prepare(&sql)?;
         let items = stmt
             .query_map(params_refs.as_slice(), Self::row_to_item)?
-            .filter_map(std::result::Result::ok)
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
 
         Ok(items)
     }
@@ -714,11 +729,31 @@ impl ClipboardRepository {
     pub fn batch_delete(
         &self,
         ids: &[i64],
+        expected: Option<&[String]>,
     ) -> Result<(i64, Vec<String>, Vec<String>), rusqlite::Error> {
         if ids.is_empty() {
             return Ok((0, vec![], vec![]));
         }
         let conn = self.write_conn.lock();
+        let verified;
+        let ids = if let Some(hashes) = expected {
+            if hashes.len() != ids.len() {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let mut check = conn.prepare(
+                "SELECT EXISTS(SELECT 1 FROM clipboard_items WHERE id=? AND content_hash=?)",
+            )?;
+            let mut keep = Vec::new();
+            for (&id, hash) in ids.iter().zip(hashes) {
+                if check.query_row(rusqlite::params![id, hash], |row| row.get::<_, bool>(0))? {
+                    keep.push(id);
+                }
+            }
+            verified = keep;
+            verified.as_slice()
+        } else {
+            ids
+        };
         let placeholders: Vec<String> = ids.iter().map(|_| "?".to_string()).collect();
         let in_clause = placeholders.join(",");
 
@@ -1045,8 +1080,16 @@ impl ClipboardRepository {
         Ok(())
     }
 
-    /// 更新文本内容（编辑功能）
-    pub fn update_text_content(&self, id: i64, new_text: &str) -> Result<(), rusqlite::Error> {
+    /// Refuse a stale write if another capture or sync replaced this row.
+    pub fn update_text_content(
+        &self,
+        id: i64,
+        new_text: &str,
+        expected: Option<&str>,
+    ) -> Result<String, rusqlite::Error> {
+        if new_text.trim().is_empty() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         let conn = self.write_conn.lock();
         let preview: String = new_text.chars().take(200).collect();
         let byte_size = new_text.len() as i64;
@@ -1058,14 +1101,38 @@ impl ClipboardRepository {
         let semantic_hash =
             semantic_hash_from_text(new_text).unwrap_or_else(|| content_hash.clone());
 
-        // 降级为 text 类型，清除 html/rtf/文件字段
-        conn.execute(
+        // Editing the plain representation replaces rich text, never attachments.
+        let changed = conn.execute(
             "UPDATE clipboard_items SET text_content = ?1, preview = ?2, content_hash = ?3, semantic_hash = ?4, \
              byte_size = ?5, char_count = ?6, content_type = 'text', \
-             html_content = NULL, rtf_content = NULL, image_path = NULL, file_paths = NULL, file_payload = NULL WHERE id = ?7",
-            params![new_text, preview, content_hash, semantic_hash, byte_size, char_count, id],
+             html_content = NULL, rtf_content = NULL, image_path = NULL, file_paths = NULL, file_payload = NULL WHERE id = ?7 \
+             AND (?8 IS NULL OR (content_hash = ?8 AND content_type IN ('text','html','rtf','url') \
+             AND file_payload IS NULL AND image_path IS NULL AND file_paths IS NULL))",
+            params![new_text, preview, content_hash, semantic_hash, byte_size, char_count, id, expected],
         )?;
-        debug!("Updated text content for item {}", id);
+        if changed != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        Ok(content_hash)
+    }
+
+    /// Restore only content fields. Keep changes to pinning, groups and usage intact.
+    pub fn restore_text_edit(
+        &self,
+        original: &ClipboardItem,
+        expected: &str,
+    ) -> Result<(), rusqlite::Error> {
+        let changed = self.write_conn.lock().execute(
+            "UPDATE clipboard_items SET text_content=?1,preview=?2,content_hash=?3,semantic_hash=?4, \
+             byte_size=?5,char_count=?6,content_type=?7,html_content=?8,rtf_content=?9 \
+             WHERE id=?10 AND content_hash=?11 AND content_type='text'",
+            params![original.text_content,original.preview,original.content_hash,original.semantic_hash,
+                    original.byte_size,original.char_count,original.content_type,original.html_content,
+                    original.rtf_content,original.id,expected],
+        )?;
+        if changed != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
         Ok(())
     }
 
@@ -1727,6 +1794,90 @@ mod tests {
     }
 
     #[test]
+    fn search_terms_filters_and_changed_deletion() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        let id = repo
+            .insert(make_text_item("包装 100% shipping_cost"))
+            .unwrap();
+        repo.insert(make_text_item("shippingXcost")).unwrap();
+        repo.write_conn.lock().execute("UPDATE clipboard_items SET source_app_name='Sample',created_at=datetime('now','localtime','-1 day') WHERE id=?",[id]).unwrap();
+        let mut opt = QueryOptions {
+            source: Some("Sample".into()),
+            period: Some("yesterday".into()),
+            search: Some("shipping_cost   包装 100%".into()),
+            ..Default::default()
+        };
+        assert_eq!(repo.list(opt.clone()).unwrap()[0].id, id);
+        opt.period = Some("week".into());
+        assert_eq!(repo.count(opt.clone()).unwrap(), 1);
+        opt.period = Some("today".into());
+        assert_eq!(repo.count(opt.clone()).unwrap(), 0);
+        opt.source = None;
+        opt.period = None;
+        opt.search = Some("shipping_cost".into());
+        assert_eq!(repo.count(opt).unwrap(), 1);
+        assert_eq!(
+            repo.batch_delete(&[id], Some(&["changed".into()]))
+                .unwrap()
+                .0,
+            0
+        );
+        let hash = repo.get_by_id(id).unwrap().unwrap().content_hash;
+        assert_eq!(repo.batch_delete(&[id], Some(&[hash])).unwrap().0, 1);
+    }
+
+    #[test]
+    fn synthetic_history_scale() {
+        if std::env::var_os("EC_SCALE_CHECK").is_none() {
+            return;
+        }
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        for n in [10000, 50000, 100000] {
+            repo.write_conn.lock().execute_batch(&format!("WITH RECURSIVE seq(i) AS (SELECT count(*)+1 FROM clipboard_items UNION ALL SELECT i+1 FROM seq WHERE i<{n}) INSERT INTO clipboard_items(content_type,text_content,preview,content_hash,semantic_hash,sort_order) SELECT 'text','Sample 包装 shipping cost '||i,'Sample',i,i,i FROM seq;")).unwrap();
+            let t = std::time::Instant::now();
+            let all = repo
+                .list(QueryOptions {
+                    search: Some("shipping".into()),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(all.len(), n);
+            println!("SCALE all {n} ms={}", t.elapsed().as_millis());
+            drop(all);
+            let t = std::time::Instant::now();
+            assert_eq!(
+                repo.list(QueryOptions {
+                    search: Some("shipping".into()),
+                    limit: Some(251),
+                    ..Default::default()
+                })
+                .unwrap()
+                .len(),
+                251
+            );
+            println!("SCALE first {n} ms={}", t.elapsed().as_millis());
+            for q in ["包装 999", "shipping 999", "not-found"] {
+                let mut times = vec![];
+                for _ in 0..5 {
+                    let t = std::time::Instant::now();
+                    let list = repo
+                        .list(QueryOptions {
+                            search: Some(q.to_owned()),
+                            ..Default::default()
+                        })
+                        .unwrap();
+                    assert_eq!(list.is_empty(), q == "not-found");
+                    times.push(t.elapsed().as_millis());
+                }
+                times.sort();
+                println!("SCALE {n} {q} median={} max={}", times[2], times[4]);
+            }
+        }
+    }
+
+    #[test]
     fn batch_delete() {
         let db = temp_db();
         let repo = ClipboardRepository::new(&db);
@@ -1734,7 +1885,7 @@ mod tests {
         let id2 = repo.insert(make_text_item("batch2")).unwrap();
         let id3 = repo.insert(make_text_item("batch3")).unwrap();
 
-        let (deleted, _paths, _payloads) = repo.batch_delete(&[id1, id3]).unwrap();
+        let (deleted, _paths, _payloads) = repo.batch_delete(&[id1, id3], None).unwrap();
         assert_eq!(deleted, 2);
         assert!(repo.get_by_id(id1).unwrap().is_none());
         assert!(repo.get_by_id(id2).unwrap().is_some());
@@ -1745,7 +1896,7 @@ mod tests {
     fn batch_delete_empty_ids() {
         let db = temp_db();
         let repo = ClipboardRepository::new(&db);
-        let (deleted, paths, payloads) = repo.batch_delete(&[]).unwrap();
+        let (deleted, paths, payloads) = repo.batch_delete(&[], None).unwrap();
         assert_eq!(deleted, 0);
         assert!(paths.is_empty());
         assert!(payloads.is_empty());
@@ -1951,11 +2102,43 @@ mod tests {
     }
 
     #[test]
+    fn inline_autosave_and_undo_preserve_rich_text_and_later_pin_changes() {
+        let db = temp_db();
+        let repo = ClipboardRepository::new(&db);
+        let mut row = make_text_item("original");
+        row.html_content = Some("<b>original</b>".to_owned());
+        let id = repo.insert(row).unwrap();
+        let original = repo.get_by_id(id).unwrap().unwrap();
+        let first = repo
+            .update_text_content(id, "draft", Some(&original.content_hash))
+            .unwrap();
+        let last = repo
+            .update_text_content(id, "中文\nsecond", Some(&first))
+            .unwrap();
+        assert!(repo.restore_text_edit(&original, &first).is_err());
+        assert!(repo.update_text_content(id, "stale", Some(&first)).is_err());
+        assert!(repo.update_text_content(id, "   ", Some(&last)).is_err());
+        repo.toggle_pin(id).unwrap();
+        let saved = repo.get_by_id(id).unwrap().unwrap();
+        assert_eq!(saved.text_content.as_deref(), Some("中文\nsecond"));
+        assert_eq!(saved.char_count, Some(9));
+        assert!(saved.html_content.is_none());
+        repo.restore_text_edit(&original, &last).unwrap();
+        let restored = repo.get_by_id(id).unwrap().unwrap();
+        assert_eq!(restored.html_content.as_deref(), Some("<b>original</b>"));
+        assert_eq!(restored.content_hash, original.content_hash);
+        assert_eq!(restored.text_content, original.text_content);
+        assert!(restored.is_pinned);
+        repo.delete(id).unwrap();
+        assert!(repo.restore_text_edit(&original, &last).is_err());
+    }
+
+    #[test]
     fn update_text_content() {
         let db = temp_db();
         let repo = ClipboardRepository::new(&db);
         let id = repo.insert(make_text_item("original text")).unwrap();
-        repo.update_text_content(id, "updated text").unwrap();
+        repo.update_text_content(id, "updated text", None).unwrap();
         let item = repo.get_by_id(id).unwrap().unwrap();
         assert_eq!(item.text_content.as_deref(), Some("updated text"));
         assert_eq!(item.content_type, "text");

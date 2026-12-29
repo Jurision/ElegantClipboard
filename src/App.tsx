@@ -18,7 +18,9 @@ import { listen } from "@tauri-apps/api/event";
 import debounce from "lodash.debounce";
 import { useShallow } from "zustand/react/shallow";
 import { ClipboardList } from "@/components/ClipboardList";
+import { HistoryEditNotice } from "@/components/InlineTextEditor";
 import { Onboarding } from "@/components/Onboarding";
+import { clearCachedTextPreviewContent, textPreviewHandoff } from "@/components/text-preview";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -44,6 +46,7 @@ import { filterToolbarButtonsForWebDAV } from "@/lib/webdav-availability";
 import { useClipboardStore } from "@/stores/clipboard";
 import { useGroupStore } from "@/stores/groups";
 import type { Group } from "@/stores/groups";
+import { finishHistoryEdit, handleEditEscape } from "@/stores/history-edit";
 import type { ToolbarButton } from "@/stores/ui-settings";
 import { useUISettings } from "@/stores/ui-settings";
 
@@ -89,10 +92,11 @@ function App() {
     })),
   );
   const batchMode = useClipboardStore((s) => s.batchMode);
+  const moreResults=useClipboardStore(s=>s.nextOffset!=null);
   const selectedIds = useClipboardStore((s) => s.selectedIds);
   const setBatchMode = useClipboardStore((s) => s.setBatchMode);
   const batchDelete = useClipboardStore((s) => s.batchDelete);
-  const [batchDeleteDialogOpen, setBatchDeleteDialogOpen] = useState(false);
+  const {source,period,setFilters,pendingCount,deleteError,undoDelete}=useClipboardStore(useShallow(s=>({source:s.source,period:s.period,setFilters:s.setFilters,pendingCount:s.pendingCount,deleteError:s.deleteError,undoDelete:s.undoDelete})));
   const [webdavSyncing, setWebdavSyncing] = useState(false);
   const { groups, fetchGroups, createGroup, renameGroup, deleteGroup } = useGroupStore();
   const autoResetState = useUISettings((s) => s.autoResetState);
@@ -255,6 +259,21 @@ function App() {
   const [suppressTooltips, setSuppressTooltips] = useState(false);
   const suppressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  useEffect(() => {
+    const hover = listen<{ token: number; active: boolean }>("text-preview-hover", ({ payload }) => {
+      textPreviewHandoff.update(payload.token, "preview", payload.active);
+    });
+    // Editing is not a new capture. Keep the active search and avoid the copy sound.
+    const edited = listen<number>("clipboard-text-edited", ({ payload }) => {
+      clearCachedTextPreviewContent(payload);
+      void refresh();
+    });
+    return () => {
+      void hover.then((off) => off());
+      void edited.then((off) => off());
+    };
+  }, [refresh]);
+
   // 监听剪贴板变化，标记脏数据
   useEffect(() => {
     const unlisten = listen("clipboard-updated", () => {
@@ -296,6 +315,7 @@ function App() {
   // 窗口隐藏时关闭弹出层并可选重置状态
   useEffect(() => {
     const unlisten = listen("window-hidden", () => {
+      void finishHistoryEdit();
       releaseWebViewFocus();
       setWindowVisible(false);
       dismissOverlays();
@@ -312,6 +332,7 @@ function App() {
 
   // ESC 键处理（后端钩子 + DOM 双通道）
   const handleEscape = useCallback(async () => {
+    if (handleEditEscape()) return;
     // 先关闭新手引导
     if (!onboardingCompleted) {
       setOnboardingCompleted(true);
@@ -338,7 +359,7 @@ function App() {
   // DOM 键盘事件通道
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && e.isTrusted) {
+      if (e.key === "Escape" && e.isTrusted && !e.isComposing) {
         e.preventDefault();
         handleEscape();
       }
@@ -547,7 +568,12 @@ function App() {
       >
         {/* 搜索栏 */}
         <div className="relative flex-1" style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}>
-          <Search16Regular className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground z-10" />
+          <label className="absolute left-1 top-1/2 -translate-y-1/2 z-10 p-2" title="按复制日期筛选">
+            <Search16Regular className={period ? "text-primary":"text-muted-foreground"} />
+            <select className="absolute inset-0 opacity-0 cursor-pointer w-full" aria-label="按复制日期筛选" value={period} onChange={e=>setFilters(source,e.target.value as typeof period)}>
+              <option value="">全部日期</option><option value="today">今天</option><option value="yesterday">昨天</option><option value="week">最近 7 天</option>
+            </select>
+          </label>
           <Input
             ref={inputRef}
             type="text"
@@ -558,7 +584,7 @@ function App() {
           />
           {searchQuery && (
             <div className="absolute right-8 top-1/2 -translate-y-1/2 flex items-center gap-1 z-10 pointer-events-none">
-              <span className="text-xs text-muted-foreground tabular-nums">{t("app.searchResultCount", { count: itemCount })}</span>
+              <span className="text-xs text-muted-foreground tabular-nums">{t("app.searchResultCount", { count: itemCount })}{moreResults && "+"}</span>
             </div>
           )}
           {searchQuery && (
@@ -605,7 +631,7 @@ function App() {
               {t("app.batchMergePaste")}
             </button>
             <button
-              onClick={() => setBatchDeleteDialogOpen(true)}
+              onClick={() => void batchDelete()}
               disabled={selectedIds.size === 0}
               className="text-xs px-2 py-1 rounded-md bg-destructive-subtle text-destructive hover:bg-destructive-subtle-hover transition-surface disabled:opacity-40 disabled:cursor-not-allowed"
             >
@@ -621,9 +647,17 @@ function App() {
         </div>
       )}
 
+      {(source || period) && <div className="flex gap-2 text-xs px-3 py-1 text-primary">
+        {source && <button className="truncate" onClick={()=>setFilters("",period)}>{source} ×</button>}
+        {period && <button className="shrink-0" onClick={()=>setFilters(source,"")}>{{today:"今天",yesterday:"昨天",week:"最近 7 天"}[period]} ×</button>}
+      </div>}
+      {(pendingCount>0||deleteError) && <div role="status" className="fixed bottom-16 left-1/2 -translate-x-1/2 z-50 rounded-xl bg-foreground text-background text-sm py-2 px-4 shadow-lg whitespace-nowrap">
+        {pendingCount>0 ? <>已删除 {pendingCount} 条 <button className="ml-3 underline" onClick={undoDelete}>撤销</button></>:"部分记录未删除，已刷新"}
+      </div>}
       {/* 剪贴板列表 */}
       <div className="flex-1 overflow-hidden">
         <ClipboardList searchInputRef={inputRef} />
+        <HistoryEditNotice />
       </div>
 
       {/* 底部分组选择 */}
@@ -746,32 +780,6 @@ function App() {
           </div>
         </div>
       )}
-
-      {/* 批量删除确认对话框 */}
-      <Dialog open={batchDeleteDialogOpen} onOpenChange={setBatchDeleteDialogOpen}>
-        <DialogContent showCloseButton={false}>
-          <DialogHeader className="text-left">
-            <DialogTitle>{t("app.batchDeleteTitle")}</DialogTitle>
-            <DialogDescription className="text-left">
-              {t("app.batchDeleteDescription", { count: selectedIds.size })}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setBatchDeleteDialogOpen(false)}>
-              {t("common.cancel")}
-            </Button>
-            <Button
-              variant="destructive"
-              onClick={async () => {
-                setBatchDeleteDialogOpen(false);
-                await batchDelete();
-              }}
-            >
-              {t("common.delete")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
 
       {/* 清空历史确认对话框 */}
       <Dialog open={clearDialogOpen} onOpenChange={setClearDialogOpen}>

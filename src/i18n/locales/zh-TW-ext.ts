@@ -49,6 +49,12 @@ export const extended = {
     invalid: "(已失效)",
   },
   textEditor: {
+    undo: "復原",
+    autoSaved: "已自動儲存",
+    failed: "儲存失敗，請檢查紀錄後重試",
+    emptyEdit: "留空會恢復原文",
+    unavailable: "無法讀取原文",
+    undoFailed: "紀錄已變更，無法復原",
     title: "編輯文字",
     unsaved: "● 未儲存",
     noContent: "無內容",

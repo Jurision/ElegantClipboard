@@ -116,6 +116,13 @@ pub fn register(shortcut_str: &str, callback: ShortcutCallback) -> bool {
 }
 
 /// 注销快捷键
+pub(crate) fn fallback_active(key: &str) -> bool {
+    FALLBACK_HOOK_INSTALLED.load(Ordering::SeqCst)
+        && FALLBACK_REGISTRATION
+            .lock()
+            .as_ref()
+            .is_some_and(|r| r.shortcut.eq_ignore_ascii_case(key))
+}
 pub fn unregister(shortcut_str: &str) {
     let Some(app) = APP_HANDLE.get() else {
         return;

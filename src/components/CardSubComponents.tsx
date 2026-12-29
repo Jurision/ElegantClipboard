@@ -6,6 +6,7 @@ import {
   Star16Filled,
   Delete16Regular,
   Copy16Regular,
+  Edit16Regular,
   Translate16Regular,
   Document16Regular,
   Folder16Regular,
@@ -183,6 +184,7 @@ interface ActionToolbarProps {
   onTogglePin: (e: React.MouseEvent) => void;
   onToggleFavorite: (e: React.MouseEvent) => void;
   onCopy: (e: React.MouseEvent) => void;
+  onEdit?: () => void;
   onDelete: (e: React.MouseEvent) => void;
   onTranslate?: (e: React.MouseEvent) => void;
   translateActive?: boolean;
@@ -193,6 +195,7 @@ export const ActionToolbar = ({
   onTogglePin,
   onToggleFavorite,
   onCopy,
+  onEdit,
   onDelete,
   onTranslate,
   translateActive,
@@ -235,6 +238,25 @@ export const ActionToolbar = ({
       </TooltipTrigger>
       <TooltipContent>{t("clipboard.copy")}</TooltipContent>
     </Tooltip>
+    {onEdit && (
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7"
+            aria-label={t("clipboard.contextMenu.edit")}
+            onClick={(event) => {
+              event.stopPropagation();
+              onEdit();
+            }}
+          >
+            <Edit16Regular className="w-3.5 h-3.5" />
+          </Button>
+        </TooltipTrigger>
+        <TooltipContent>{t("clipboard.contextMenu.edit")}</TooltipContent>
+      </Tooltip>
+    )}
     {onTranslate && (
       <Tooltip>
         <TooltipTrigger asChild>

@@ -820,6 +820,44 @@ mod tests {
         assert!(!copy.valid(SRC, 22, now + Duration::from_secs(16)));
     }
     #[test]
+    fn sibling_process_can_publish_but_unrelated_writer_is_rejected() {
+        use std::process::Command;
+        let flag = "EC_SELECTION_SIBLING";
+        if let Ok(parent) = std::env::var(flag) {
+            let parent = parent.parse::<u32>().unwrap();
+            let me = std::process::id();
+            assert_ne!(parent, me);
+            assert!(related_writer(parent, me));
+            assert!(!related_writer(parent, 0));
+            let mut ticks = 0;
+            let (text, _) = poll_text(
+                22,
+                Target {
+                    process: parent,
+                    ..SRC
+                },
+                || true,
+                || {
+                    ticks += 1;
+                    if ticks < 8 {
+                        (22, None)
+                    } else {
+                        (23, Some(me))
+                    }
+                },
+                || Some("fresh".into()),
+                || {},
+            );
+            assert_eq!(text.as_deref(), Some("fresh"));
+            return;
+        }
+        let result=Command::new(std::env::current_exe().unwrap()).args(["--exact","commands::translate::selection::tests::sibling_process_can_publish_but_unrelated_writer_is_rejected"]).env(flag,std::process::id().to_string()).output().unwrap();
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{result:?}"
+        );
+    }
+    #[test]
     fn shared_binary_requires_full_path() {
         assert!(same_binary("C:/foo/app.exe", "C:/foo/app.exe"));
         assert!(!same_binary("C:/foo/app.exe", "D:/foo/app.exe"));

@@ -164,7 +164,20 @@ export function ClipboardList({ searchInputRef }: ClipboardListProps) {
 
   // 搜索/类型筛选时隐藏快捷粘贴序号（过滤后的顺序与快捷粘贴槽位顺序不一致）
   // 自定义分组仍显示序号（quick_paste 分组隔离）
-  const showSlotBadges = !searchQuery && !selectedGroup;
+  const nextOffset=useClipboardStore(s=>s.nextOffset);
+  useEffect(()=>{
+    if(!customScrollParent || nextOffset==null || isLoading)return;
+    const check=()=>{
+      const el=customScrollParent;
+      if(el.clientHeight>0 && el.scrollHeight-el.scrollTop-el.clientHeight<450)
+        void useClipboardStore.getState().fetchItems({append:true});
+    };
+    customScrollParent.addEventListener("scroll",check,{passive:true});
+    return ()=>customScrollParent.removeEventListener("scroll",check);
+  },[customScrollParent,nextOffset,isLoading]);
+
+  const filtered=useClipboardStore(s=>Boolean(s.source||s.period));
+  const showSlotBadges = !filtered && !searchQuery && !selectedGroup;
 
   const handleDragEnd = useCallback(
     async (oldIndex: number, newIndex: number) => {

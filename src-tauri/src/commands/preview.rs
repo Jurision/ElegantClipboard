@@ -9,8 +9,8 @@ static IMAGE_PREVIEW_TOKEN: AtomicU64 = AtomicU64::new(0);
 static TEXT_PREVIEW_TOKEN: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
-fn image_preview_window_effect(_requested_effect: Option<&str>) -> &'static str {
-    // Image previews are large transparent canvases; DWM materials fill the whole canvas.
+fn preview_window_effect(_requested_effect: Option<&str>) -> &'static str {
+    // Both previews rely on alpha around their content. DWM fills the entire rectangular HWND.
     "none"
 }
 
@@ -59,6 +59,8 @@ pub(crate) fn force_hide_image_preview<R: tauri::Runtime>(app: &tauri::AppHandle
 
 pub(crate) fn force_hide_text_preview<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let run = |app: &tauri::AppHandle<R>| {
+        #[cfg(windows)]
+        crate::input_monitor::set_text_preview_handle(0);
         invalidate_all_preview_tokens(&TEXT_PREVIEW_TOKEN);
         TEXT_PREVIEW_UPDATE_SEQ.fetch_add(1, Ordering::AcqRel);
         if let Some(window) = app.get_webview_window("text-preview") {
@@ -110,7 +112,7 @@ pub async fn show_image_preview(
     if token != 0 && !promote_preview_token(&IMAGE_PREVIEW_TOKEN, token) {
         return Ok(());
     }
-    let image_window_effect = image_preview_window_effect(window_effect.as_deref());
+    let image_window_effect = preview_window_effect(window_effect.as_deref());
 
     // 守卫：主窗必须可见，否则拒绝显示预览。
     // 防御悬停倒计时与主窗关闭之间的竞态：即便 token 巧合匹配通过 promote，
@@ -146,7 +148,7 @@ pub async fn show_image_preview(
         .build()
         .map_err(|e| format!("创建预览窗口失败: {e}"))?
     };
-    apply_preview_window_effect(&window, Some(image_window_effect));
+    keep_preview_transparent(&window);
 
     if token != 0 && !is_preview_token_current(&IMAGE_PREVIEW_TOKEN, token) {
         return Ok(());
@@ -229,6 +231,7 @@ pub async fn hide_image_preview(app: tauri::AppHandle, token: Option<u64>) {
 #[allow(clippy::too_many_arguments)]
 pub async fn show_text_preview(
     app: tauri::AppHandle,
+    query: Option<String>,
     text: String,
     win_x: f64,
     win_y: f64,
@@ -288,8 +291,7 @@ pub async fn show_text_preview(
         .build()
         .map_err(|e| format!("创建文本预览窗口失败: {e}"))?;
 
-        // 应用窗口特效，与主窗口保持一致
-        apply_preview_window_effect(&w, window_effect.as_deref());
+        keep_preview_transparent(&w);
 
         w
     };
@@ -308,17 +310,23 @@ pub async fn show_text_preview(
     }));
 
     let _ = window.set_always_on_top(true);
-    // 点击穿透，滚动由主窗口 Ctrl+滚轮驱动
-    let _ = window.set_ignore_cursor_events(true);
+    // 悬停显示时不抢焦点，用户点击后由 WebView 原生处理选字、滚动和复制。
+    let _ = window.set_ignore_cursor_events(false);
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        crate::input_monitor::set_text_preview_handle(hwnd.0 as isize);
+    }
 
     let update_payload = serde_json::json!({
+        "token": token,
         "text": text,
+        "query":query,
         "align": align.as_deref().unwrap_or("left"),
         "theme": theme.as_deref().unwrap_or("light"),
         "sharpCorners": sharp_corners.unwrap_or(false),
         "colorTheme": color_theme.as_deref().unwrap_or("default"),
         "systemAccent": system_accent,
-        "windowEffect": window_effect.as_deref().unwrap_or("none"),
+        "windowEffect": preview_window_effect(window_effect.as_deref()),
         "uiFontFamily": ui_font_family,
         "fontFamily": font_family,
         "fontSize": font_size,
@@ -414,60 +422,37 @@ pub fn is_log_to_file_enabled() -> bool {
     AppConfig::load().is_log_to_file()
 }
 
-/// 主窗口切换窗口特效时，同步已打开的预览 WebView 的 DWM 背景
+/// A main-window theme change must never re-enable a rectangular DWM backdrop.
 #[tauri::command]
-pub fn sync_preview_window_effects(app: tauri::AppHandle, window_effect: Option<String>) {
-    let effect = window_effect.as_deref();
-    if let Some(w) = app.get_webview_window("text-preview") {
-        apply_preview_window_effect(&w, effect);
-    }
-    if let Some(w) = app.get_webview_window("image-preview") {
-        apply_preview_window_effect(&w, Some(image_preview_window_effect(effect)));
+pub fn sync_preview_window_effects(app: tauri::AppHandle) {
+    for label in ["text-preview", "image-preview"] {
+        if let Some(window) = app.get_webview_window(label) {
+            keep_preview_transparent(&window);
+        }
     }
 }
 
-/// 为预览窗口应用系统级窗口特效（Acrylic/Mica/Tabbed）；`none` 时清除 DWM 并恢复 layered
 #[cfg(target_os = "windows")]
-fn apply_preview_window_effect(window: &tauri::WebviewWindow, effect: Option<&str>) {
+fn keep_preview_transparent(window: &tauri::WebviewWindow) {
     use windows::Win32::Foundation::HWND;
 
     let Ok(raw_hwnd) = window.hwnd() else { return };
     let hwnd = HWND(raw_hwnd.0.cast());
-
-    let effect_name = effect.unwrap_or("none");
-    let is_effect = effect_name != "none";
-    super::window_utils::set_ws_ex_layered(hwnd, !is_effect);
-
+    super::window_utils::set_ws_ex_layered(hwnd, true);
     let _ = window_vibrancy::clear_mica(window);
     let _ = window_vibrancy::clear_acrylic(window);
     let _ = window_vibrancy::clear_tabbed(window);
-
-    if !is_effect {
-        return;
-    }
-
-    let result = match effect_name {
-        "mica" => window_vibrancy::apply_mica(window, None),
-        "acrylic" => window_vibrancy::apply_acrylic(window, Some((0, 0, 0, 0))),
-        "tabbed" => window_vibrancy::apply_tabbed(window, None),
-        _ => return,
-    };
-
-    if let Err(e) = result {
-        tracing::debug!("Preview window effect '{}' failed: {}", effect_name, e);
-        super::window_utils::set_ws_ex_layered(hwnd, true);
-    }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn apply_preview_window_effect(_window: &tauri::WebviewWindow, _effect: Option<&str>) {}
+fn keep_preview_transparent(_window: &tauri::WebviewWindow) {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn image_preview_forces_transparent_window_effect() {
+    fn both_previews_force_transparent_window_effect() {
         for requested in [
             Some("mica"),
             Some("acrylic"),
@@ -475,7 +460,7 @@ mod tests {
             Some("none"),
             None,
         ] {
-            assert_eq!(image_preview_window_effect(requested), "none");
+            assert_eq!(preview_window_effect(requested), "none");
         }
     }
 }

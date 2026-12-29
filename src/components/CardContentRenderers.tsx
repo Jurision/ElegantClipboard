@@ -48,6 +48,7 @@ export const CardFooter = ({
       ))}
     </div>
     <div className="flex items-center gap-1.5 shrink-0">
+      {(sourceAppIcon || sourceAppName) && <button type="button" data-filter-source title="仅看此来源" aria-label="按来源筛选" className="inline-flex items-center gap-1 min-w-5 min-h-5 justify-center hover:text-primary" onPointerDown={e=>e.stopPropagation()}>
       {sourceAppIcon && (
         <img
           src={convertFileSrc(sourceAppIcon)}
@@ -59,6 +60,7 @@ export const CardFooter = ({
       {sourceAppName && (
         <span className="truncate max-w-[128px]">{sourceAppName}</span>
       )}
+      </button>}
       {index !== undefined && index >= 0 && !isDragOverlay && (
         <span
           className={cn(

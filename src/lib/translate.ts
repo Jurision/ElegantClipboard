@@ -76,7 +76,7 @@ function localizeTranslateError(error: unknown): string {
   return localized !== i18nKey ? localized : error;
 }
 
-export async function translateText(text: string, providerOverride?: TranslateProvider): Promise<string> {
+export async function translateText(text: string, providerOverride?: TranslateProvider, refresh=false): Promise<string> {
   const settings = useTranslateSettings.getState();
   if (!settings.enabled) throw new Error(t("translate.errors.FEATURE_DISABLED"));
 
@@ -84,6 +84,7 @@ export async function translateText(text: string, providerOverride?: TranslatePr
 
   try {
     return await invoke<string>("translate_text", {
+      refresh,
       text,
       from,
       to,

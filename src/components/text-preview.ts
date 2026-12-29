@@ -116,3 +116,42 @@ export function setCachedTextPreviewContent(id: number, text: string): void {
     textPreviewContentCache.delete(oldestKey);
   }
 }
+
+export function clearCachedTextPreviewContent(id: number): void {
+  textPreviewContentCache.delete(id);
+}
+
+// Only the card that opened this preview can hand it to the other WebView.
+// An older lease must never dismiss a newer selection.
+export function createPreviewHandoff(graceMs = 550) {
+  let owner: { token: number; close: () => void; card: boolean; preview: boolean } | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  function release(token: number) {
+    if (owner?.token !== token) return;
+    clearTimeout(timer);
+    owner = undefined;
+  }
+
+  function update(token: number, surface: "card" | "preview", active: boolean) {
+    if (!owner || owner.token !== token) return;
+    owner[surface] = active;
+    clearTimeout(timer);
+    if (owner.card || owner.preview) return;
+    timer = setTimeout(() => {
+      if (!owner || owner.token !== token) return;
+      const { close } = owner;
+      release(token);
+      close();
+    }, graceMs);
+  }
+
+  function claim(token: number, close: () => void) {
+    clearTimeout(timer);
+    owner = { token, close, card: true, preview: false };
+  }
+
+  return { claim, update, release };
+}
+
+export const textPreviewHandoff = createPreviewHandoff();

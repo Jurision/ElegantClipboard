@@ -1,7 +1,7 @@
 use crate::database::{ClipboardItem, ClipboardRepository};
 use clipboard_rs::Clipboard as ClipboardTrait;
 use std::sync::Arc;
-use tauri::State;
+use tauri::{Emitter, State};
 use tracing::{debug, info};
 
 use super::{AppState, hide_main_window_if_not_pinned, with_paused_monitor};
@@ -199,6 +199,8 @@ pub fn simulate_paste() -> Result<(), String> {
 pub async fn get_clipboard_items(
     state: State<'_, Arc<AppState>>,
     search: Option<String>,
+    source: Option<String>,
+    period: Option<String>,
     content_type: Option<String>,
     pinned_only: Option<bool>,
     favorite_only: Option<bool>,
@@ -209,9 +211,14 @@ pub async fn get_clipboard_items(
     use crate::database::QueryOptions;
 
     let repo = ClipboardRepository::new(&state.db);
-    let search_keyword = search.clone();
+    let search_keyword = search
+        .as_deref()
+        .and_then(|s| s.split_whitespace().next())
+        .map(str::to_owned);
     let options = QueryOptions {
         search,
+        source,
+        period,
         content_type,
         pinned_only: pinned_only.unwrap_or(false),
         favorite_only: favorite_only.unwrap_or(false),
@@ -357,10 +364,12 @@ pub async fn delete_clipboard_item(state: State<'_, Arc<AppState>>, id: i64) -> 
 pub async fn batch_delete_clipboard_items(
     state: State<'_, Arc<AppState>>,
     ids: Vec<i64>,
+    expected: Option<Vec<String>>,
 ) -> Result<i64, String> {
     let repo = ClipboardRepository::new(&state.db);
-    let (deleted, image_paths, file_payloads) =
-        repo.batch_delete(&ids).map_err(|e| e.to_string())?;
+    let (deleted, image_paths, file_payloads) = repo
+        .batch_delete(&ids, expected.as_deref())
+        .map_err(|e| e.to_string())?;
     crate::clipboard::cleanup_deleted_assets(&image_paths, &file_payloads);
     debug!("Batch deleted {} clipboard items", deleted);
     Ok(deleted)
@@ -428,9 +437,65 @@ pub async fn set_active_group(
     Ok(())
 }
 
+// The undo snapshot lives only in memory, scoped to the current edit. No extra
+// plaintext files, clipboard writes, or events carrying text are created.
+static TEXT_UNDO: parking_lot::Mutex<Option<(String, ClipboardItem)>> =
+    parking_lot::Mutex::new(None);
+
+#[tauri::command]
+pub fn forget_history_edit(session: String) {
+    let mut slot = TEXT_UNDO.lock();
+    if slot.as_ref().is_some_and(|(key, _)| key == &session) {
+        *slot = None;
+    }
+}
+
+/// Apply one serialized edit. Only a missing value requests undo, never an empty string.
+#[tauri::command]
+pub async fn edit_history_text(
+    state: State<'_, Arc<AppState>>,
+    session: String,
+    id: i64,
+    expected_hash: String,
+    new_text: Option<String>,
+) -> Result<String, String> {
+    let repo = ClipboardRepository::new(&state.db);
+    let mut slot = TEXT_UNDO.lock();
+    let original = slot
+        .as_ref()
+        .filter(|(key, row)| key == &session && row.id == id);
+    if let Some(text) = new_text {
+        let snapshot = if original.is_some() {
+            None
+        } else {
+            let item = repo
+                .get_by_id(id)
+                .map_err(|e| e.to_string())?
+                .filter(|row| row.content_hash == expected_hash)
+                .ok_or("Entry changed")?;
+            Some((session, item))
+        };
+        let hash = repo
+            .update_text_content(id, &text, Some(&expected_hash))
+            .map_err(|e| e.to_string())?;
+        if snapshot.is_some() {
+            *slot = snapshot;
+        }
+        Ok(hash)
+    } else {
+        let (_, row) = original.ok_or("Edit expired")?;
+        repo.restore_text_edit(row, &expected_hash)
+            .map_err(|e| e.to_string())?;
+        let hash = row.content_hash.clone();
+        *slot = None;
+        Ok(hash)
+    }
+}
+
 /// 更新剪贴板条目的文本内容，内容为空时删除并返回 true
 #[tauri::command]
 pub async fn update_text_content(
+    app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     id: i64,
     new_text: String,
@@ -439,20 +504,22 @@ pub async fn update_text_content(
     if new_text.trim().is_empty() {
         repo.delete(id).map_err(|e| e.to_string())?;
         debug!("Deleted empty item {}", id);
+        let _ = app.emit_to("main", "clipboard-text-edited", id);
         Ok(true)
     } else {
         if let Ok(Some(item)) = repo.get_by_id(id) {
             let payloads: Vec<String> = item.file_payload.map(|p| vec![p]).unwrap_or_default();
-            repo.update_text_content(id, &new_text)
+            repo.update_text_content(id, &new_text, None)
                 .map_err(|e| e.to_string())?;
             if !payloads.is_empty() {
                 crate::clipboard::cleanup_deleted_assets(&[], &payloads);
             }
         } else {
-            repo.update_text_content(id, &new_text)
+            repo.update_text_content(id, &new_text, None)
                 .map_err(|e| e.to_string())?;
         }
         debug!("Updated text content for item {}", id);
+        let _ = app.emit_to("main", "clipboard-text-edited", id);
         Ok(false)
     }
 }

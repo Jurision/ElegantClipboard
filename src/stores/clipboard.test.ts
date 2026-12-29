@@ -110,13 +110,14 @@ describe("clipboard store", () => {
       useClipboardStore.setState({ items: mockItems });
 
       const { invoke } = await import("@tauri-apps/api/core");
-      vi.mocked(invoke).mockResolvedValueOnce(undefined);
+      vi.mocked(invoke).mockResolvedValueOnce(mockItems);
 
       await useClipboardStore.getState().deleteItem(2);
 
       const items = useClipboardStore.getState().items;
       expect(items).toHaveLength(2);
       expect(items.find((i) => i.id === 2)).toBeUndefined();
+      useClipboardStore.getState().undoDelete();
     });
   });
 
