@@ -193,13 +193,6 @@ pub fn simulate_paste() -> Result<(), String> {
     simulate_ctrl_combo(VK_V.0, "simulate_paste")
 }
 
-/// 使用 Windows SendInput API 模拟 Ctrl+C 复制选中文字。
-#[cfg(target_os = "windows")]
-pub fn simulate_copy() -> Result<(), String> {
-    use windows::Win32::UI::Input::KeyboardAndMouse::VK_C;
-    simulate_ctrl_combo(VK_C.0, "simulate_copy")
-}
-
 /// 获取剪贴板条目（支持可选过滤）
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]

@@ -570,193 +570,8 @@ pub(crate) fn save_translate_window_size(window: &tauri::WebviewWindow) {
     }
 }
 
-/// 获取系统当前选中的文字（通过模拟 Ctrl+C 读取剪贴板）
-/// 剪贴板备份：保存文本、HTML、图片、RTF 和文件，确保恢复时不丢失任何内容
-enum ClipboardBackup {
-    Empty,
-    Text(String),
-    Html {
-        html: String,
-        #[allow(dead_code)] // clipboard-rs 的 set_html 自动生成 text fallback
-        text: Option<String>,
-    },
-    /// 图片以 PNG 字节形式保存
-    Image(Vec<u8>),
-    /// RTF 富文本
-    Rtf {
-        rtf: String,
-        text: Option<String>,
-    },
-    /// 文件路径列表
-    Files(Vec<String>),
-}
-
-fn backup_clipboard() -> ClipboardBackup {
-    use clipboard_rs::Clipboard as ClipboardTrait;
-    use clipboard_rs::common::RustImage;
-
-    let Ok(ctx) = clipboard_rs::ClipboardContext::new() else {
-        return ClipboardBackup::Empty;
-    };
-    // 优先备份 HTML（包含伴生纯文本）
-    if let Ok(html) = ctx.get_html()
-        && !html.is_empty()
-    {
-        let text = ctx.get_text().ok();
-        return ClipboardBackup::Html { html, text };
-    }
-    // 其次备份 RTF
-    if let Some(rtf) = read_rtf_from_clipboard(&ctx)
-        && !rtf.is_empty()
-    {
-        let text = ctx.get_text().ok();
-        return ClipboardBackup::Rtf { rtf, text };
-    }
-    // 再备份纯文本
-    if let Ok(text) = ctx.get_text()
-        && !text.is_empty()
-    {
-        return ClipboardBackup::Text(text);
-    }
-    // 备份文件
-    if let Ok(files) = ctx.get_files()
-        && !files.is_empty()
-    {
-        return ClipboardBackup::Files(files);
-    }
-    // 最后备份图片
-    if let Ok(img) = ctx.get_image()
-        && let Ok(png) = img.to_png()
-    {
-        return ClipboardBackup::Image(png.get_bytes().to_vec());
-    }
-    ClipboardBackup::Empty
-}
-
-fn read_rtf_from_clipboard(ctx: &clipboard_rs::ClipboardContext) -> Option<String> {
-    use clipboard_rs::Clipboard as ClipboardTrait;
-    let bytes = ctx.get_buffer("Rich Text Format").ok()?;
-    if bytes.is_empty() {
-        return None;
-    }
-    // Trim trailing null (Windows clipboard convention) and encode with b64: prefix
-    // to match the storage format used by clipboard::rtf_storage
-    let trimmed = if bytes.last() == Some(&0) {
-        &bytes[..bytes.len().saturating_sub(1)]
-    } else {
-        &bytes
-    };
-    use base64::Engine as _;
-    Some(format!(
-        "b64:{}",
-        base64::engine::general_purpose::STANDARD.encode(trimmed)
-    ))
-}
-
-fn restore_clipboard(backup: &ClipboardBackup) {
-    use clipboard_rs::Clipboard as ClipboardTrait;
-    use clipboard_rs::RustImageData;
-    use clipboard_rs::common::RustImage;
-
-    let Ok(ctx) = clipboard_rs::ClipboardContext::new() else {
-        tracing::warn!("restore_clipboard: failed to create clipboard context");
-        return;
-    };
-    let result = match backup {
-        ClipboardBackup::Empty => Ok(()),
-        ClipboardBackup::Text(text) => ctx.set_text(text.clone()),
-        ClipboardBackup::Html { html, .. } => {
-            // 仅设置 HTML，clipboard-rs 会自动生成 CF_UNICODETEXT fallback
-            // 不要单独调用 set_text，避免 EmptyClipboard 清除已设置的 HTML 格式
-            ctx.set_html(html.clone())
-        }
-        ClipboardBackup::Rtf { rtf, text } => {
-            // 使用 rtf_storage 公共函数解码，自动追加 null 终止符
-            let rtf_bytes = crate::clipboard::rtf_storage::decode_rtf_for_clipboard(rtf);
-            let _ = ctx.set_buffer("Rich Text Format", rtf_bytes);
-            // 同时恢复伴生纯文本 (Bug 6)
-            if let Some(t) = text {
-                let _ = ctx.set_text(t.clone());
-            }
-            Ok(())
-        }
-        ClipboardBackup::Files(files) => ctx.set_files(files.clone()),
-        ClipboardBackup::Image(png_bytes) => match RustImageData::from_bytes(png_bytes) {
-            Ok(img) => ctx.set_image(img),
-            Err(e) => {
-                tracing::warn!(error = %e, "restore_clipboard: failed to decode image");
-                return;
-            }
-        },
-    };
-    if let Err(e) = result {
-        tracing::warn!(error = %e, "restore_clipboard: failed to write clipboard");
-    }
-}
-
-/// 获取系统当前选中的文字（通过模拟 Ctrl+C 读取剪贴板）
-fn get_selected_text_from_system(state: &Arc<AppState>) -> Result<String, String> {
-    tracing::info!("[TRANSLATE] get_selected_text_from_system start");
-    // 备份剪贴板完整内容（在暂停监控前完成，避免影响监控状态）
-    let backup = backup_clipboard();
-
-    // 使用 with_paused_monitor 确保异常安全：无论中间是否出错都会恢复监控
-    super::with_paused_monitor(state, || -> Result<String, String> {
-        #[cfg(target_os = "windows")]
-        let seq_before =
-            unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() };
-        tracing::info!("[TRANSLATE] simulating Ctrl+C, seq_before={}", seq_before);
-
-        super::clipboard::simulate_copy()?;
-
-        // 轮询剪贴板序列号，最多等待 600ms
-        #[cfg(target_os = "windows")]
-        let clipboard_changed = {
-            let mut changed = false;
-            for i in 0..30 {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                let seq_after =
-                    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() };
-                if seq_after != seq_before {
-                    tracing::info!(
-                        "[TRANSLATE] clipboard changed after {} iterations, seq_after={}",
-                        i,
-                        seq_after
-                    );
-                    changed = true;
-                    break;
-                }
-            }
-            changed
-        };
-
-        // 序列号未变时仍尝试读取剪贴板（某些应用 Ctrl+C 不更新序列号，或选中内容与剪贴板相同）
-        let text = clipboard_rs::ClipboardContext::new()
-            .ok()
-            .and_then(|ctx| ctx.get_text().ok())
-            .unwrap_or_default();
-
-        tracing::info!(
-            "[TRANSLATE] clipboard_changed={}, text_len={}",
-            clipboard_changed,
-            text.len()
-        );
-
-        if !clipboard_changed && text.is_empty() {
-            tracing::warn!("[TRANSLATE] no clipboard change and empty text");
-            return Ok(String::new());
-        }
-
-        // 恢复剪贴板原始内容（文本/HTML/图片）
-        restore_clipboard(&backup);
-
-        tracing::info!(
-            "[TRANSLATE] get_selected_text_from_system done, returning {} chars",
-            text.len()
-        );
-        Ok(text)
-    })
-}
+#[path = "selection.rs"]
+pub(crate) mod selection;
 
 /// 前端挂载后调用，获取暂存的待翻译文本
 #[tauri::command]
@@ -864,12 +679,14 @@ fn translate_selection_shortcut_callback() -> crate::hotkey::ShortcutCallback {
         // 松键后触发：避免快捷键修饰键仍按住时模拟 Ctrl+C 失败
         if key_state == crate::hotkey::KeyState::Released {
             tracing::info!("[TRANSLATE] key released, spawning trigger thread");
+            let source = selection::target();
             let app = app.clone();
             std::thread::spawn(move || {
-                tracing::info!("[TRANSLATE] trigger thread started, acquiring lock");
-                let _guard = TRANSLATE_SELECTION_LOCK.lock();
+                let Some(_guard) = TRANSLATE_SELECTION_LOCK.try_lock() else {
+                    return;
+                };
                 tracing::info!("[TRANSLATE] lock acquired, calling trigger_translate_selection");
-                trigger_translate_selection(&app);
+                trigger_translate_selection(&app, source);
                 tracing::info!("[TRANSLATE] trigger_translate_selection returned");
             });
         }
@@ -940,7 +757,7 @@ pub fn unregister_translate_selection_shortcut(app: &tauri::AppHandle) {
     }
 }
 
-fn trigger_translate_selection(app: &tauri::AppHandle) {
+fn trigger_translate_selection(app: &tauri::AppHandle, source: selection::Target) {
     tracing::info!("[TRANSLATE] trigger_translate_selection called");
     let Some(state) = app.try_state::<Arc<AppState>>() else {
         tracing::error!("[TRANSLATE] no AppState");
@@ -950,8 +767,19 @@ fn trigger_translate_selection(app: &tauri::AppHandle) {
         tracing::warn!("[TRANSLATE] selection translate unavailable, ignoring shortcut");
         return;
     }
-    match get_selected_text_from_system(&state) {
-        Ok(text) if !text.trim().is_empty() => {
+    let Some(raw) = app
+        .get_webview_window("main")
+        .and_then(|window| window.hwnd().ok())
+    else {
+        selection::hint();
+        return;
+    };
+    match selection::read(
+        &state,
+        source,
+        windows::Win32::Foundation::HWND(raw.0.cast()),
+    ) {
+        Some(text) => {
             tracing::info!(
                 "[TRANSLATE] got text ({} chars), dispatching to UI thread",
                 text.len()
@@ -975,25 +803,9 @@ fn trigger_translate_selection(app: &tauri::AppHandle) {
                 );
             }
         }
-        Ok(_) => {
-            tracing::warn!("[TRANSLATE] no text selected");
-            use tauri_plugin_notification::NotificationExt;
-            let _ = app
-                .notification()
-                .builder()
-                .title("Translate Selection")
-                .body("No text detected")
-                .show();
-        }
-        Err(e) => {
-            tracing::error!("[TRANSLATE] Failed to get selected text: {}", e);
-            use tauri_plugin_notification::NotificationExt;
-            let _ = app
-                .notification()
-                .builder()
-                .title("Translate Selection")
-                .body(format!("Failed to get selected text: {}", e))
-                .show();
+        None => {
+            tracing::warn!("[TRANSLATE] no verified selection");
+            selection::hint();
         }
     }
 }
