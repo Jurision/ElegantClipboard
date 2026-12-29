@@ -67,7 +67,7 @@ pub fn get_clipboard_source_app() -> Option<SourceAppInfo> {
 
 /// 通过 PID 获取进程 exe 路径
 #[cfg(target_os = "windows")]
-unsafe fn get_exe_path_from_pid(pid: u32) -> Option<String> {
+pub(crate) unsafe fn get_exe_path_from_pid(pid: u32) -> Option<String> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
         OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
