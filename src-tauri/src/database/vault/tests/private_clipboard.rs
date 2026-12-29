@@ -151,6 +151,7 @@ fn isolated_search_copy_and_paste() {
         return;
     }
     private_station();
+    crate::commands::translate::selection::check_isolated_restore();
     let dir = Fixture::new();
     add(&dir.db());
     let db = dir.db();
