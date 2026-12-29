@@ -1,4 +1,4 @@
-//! Selection-only path. Never send the previous clipboard as a translation request.
+//! Prefer live selection. A recent copy requires explicit confirmation for that exact revision.
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc,
@@ -149,6 +149,21 @@ impl Drop for Open {
 fn seq() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
+fn related_writer(source: u32, writer: u32) -> bool {
+    if source == 0 || writer == 0 {
+        return false;
+    }
+    if source == writer {
+        return true;
+    }
+    use crate::clipboard::source_app::get_exe_path_from_pid;
+    let paths = unsafe { (get_exe_path_from_pid(source), get_exe_path_from_pid(writer)) };
+    matches!(paths,(Some(a),Some(b)) if same_binary(&a,&b))
+}
+fn same_binary(a: &str, b: &str) -> bool {
+    !a.is_empty() && !a.contains('\u{fffd}') && a == b
+}
+
 fn owner() -> Option<u32> {
     unsafe { GetClipboardOwner().ok().map(pid) }
 }
@@ -271,17 +286,20 @@ impl Snapshot {
 }
 
 fn ours(before: u32, expected: u32, current: u32, writer: Option<u32>, process: u32) -> bool {
-    expected != before && current == expected && writer == Some(process) && process != 0
+    expected != before
+        && current == expected
+        && writer.is_some_and(|id| related_writer(process, id))
 }
 
 fn copy_once(source: Target, before: u32) -> bool {
     unsafe {
-        for _ in 0..30 {
+        for _ in 0..125 {
             if [VK_MENU, VK_CONTROL, VK_LWIN, VK_RWIN, VK_SHIFT, VK_C]
                 .iter()
                 .all(|k| GetAsyncKeyState(k.0.into()) >= 0)
             {
                 if !source.active() || seq() != before {
+                    tracing::warn!("[TRANSLATE] focus or clipboard changed before copy");
                     return false;
                 }
                 let inputs = [
@@ -304,11 +322,16 @@ fn copy_once(source: Target, before: u32) -> bool {
                         },
                     },
                 });
-                return SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == 4;
+                let sent = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+                if sent != 4 {
+                    tracing::warn!("[TRANSLATE] copy input rejected");
+                }
+                return sent == 4;
             }
             std::thread::sleep(Duration::from_millis(6));
         }
     }
+    tracing::warn!("[TRANSLATE] modifiers still pressed");
     false
 }
 
@@ -354,6 +377,14 @@ fn poll_text(
         let (now, writer) = stamp();
         let verified = state.observe(before, now, writer, source.process);
         if !active() || state.invalid {
+            tracing::warn!(
+                "[TRANSLATE] {}",
+                if state.invalid {
+                    "copy writer or revision changed"
+                } else {
+                    "focus changed during copy"
+                }
+            );
             break;
         }
         if !verified {
@@ -371,6 +402,16 @@ fn poll_text(
             return (Some(text), state.version);
         }
     }
+    if !state.invalid {
+        tracing::warn!(
+            "[TRANSLATE] {}",
+            if state.version.is_none() {
+                "no new verified clipboard revision"
+            } else {
+                "new copy has no readable text"
+            }
+        );
+    }
     (None, state.version)
 }
 
@@ -382,12 +423,17 @@ fn stamp(hwnd: HWND) -> (u32, Option<u32>) {
     (seq(), owner())
 }
 fn fallback(source: Target, hwnd: HWND) -> Option<String> {
-    let saved = (0..6).find_map(|i| {
-        if i > 0 {
-            std::thread::sleep(Duration::from_millis(15))
-        }
-        Snapshot::capture(hwnd)
-    })?;
+    let saved = (0..6)
+        .find_map(|i| {
+            if i > 0 {
+                std::thread::sleep(Duration::from_millis(15))
+            }
+            Snapshot::capture(hwnd)
+        })
+        .or_else(|| {
+            tracing::warn!("[TRANSLATE] clipboard busy or snapshot unsupported");
+            None
+        })?;
     if !copy_once(source, saved.sequence) {
         return None;
     }
@@ -410,35 +456,161 @@ fn fallback(source: Target, hwnd: HWND) -> Option<String> {
     value.filter(|_| source.active())
 }
 
+// Keep metadata only, never cache text or send a previous clipboard on first press.
+#[derive(Debug, Clone, Copy)]
+struct Recent {
+    source: Target,
+    revision: u32,
+    seen: Instant,
+    offered: Option<Instant>,
+}
+impl Recent {
+    fn valid(&self, source: Target, revision: u32, now: Instant) -> bool {
+        self.source == source
+            && self.revision == revision
+            && revision != 0
+            && now.saturating_duration_since(self.seen) <= Duration::from_secs(15)
+    }
+    fn confirmed(&self, source: Target, revision: u32, now: Instant) -> bool {
+        self.valid(source, revision, now)
+            && self.offered.is_some_and(|at| {
+                (Duration::from_millis(250)..=Duration::from_secs(3))
+                    .contains(&now.saturating_duration_since(at))
+            })
+    }
+}
+static RECENT: parking_lot::Mutex<Option<Recent>> = parking_lot::Mutex::new(None);
+
+pub(crate) fn observe_copy() -> impl FnOnce(bool) {
+    let source = target();
+    let revision = seq();
+    let seen = Instant::now();
+    move |text| {
+        if !text
+            || source.process == std::process::id()
+            || !source.active()
+            || !owner().is_some_and(|id| related_writer(source.process, id))
+            || seq() != revision
+        {
+            return;
+        }
+        let mut last = RECENT.lock();
+        if last.is_none_or(|v| v.revision != revision) {
+            *last = Some(Recent {
+                source,
+                revision,
+                seen,
+                offered: None,
+            });
+        }
+    }
+}
+fn confirm_copy(source: Target, hwnd: HWND) -> Option<String> {
+    let last = (*RECENT.lock())?;
+    if !last.confirmed(source, seq(), Instant::now()) || !source.active() {
+        return None;
+    }
+    let text = read_revision(hwnd, last)?;
+    if !source.active() || seq() != last.revision {
+        return None;
+    }
+    RECENT.lock().take();
+    Some(text)
+}
+fn read_revision(hwnd: HWND, last: Recent) -> Option<String> {
+    let source = last.source;
+    let _lock = Open::get(hwnd)?;
+    if !ours(0, last.revision, seq(), owner(), source.process) {
+        return None;
+    }
+    let text = unsafe {
+        let h = HGLOBAL(GetClipboardData(13).ok()?.0);
+        let size = GlobalSize(h);
+        if !(2..=64 * 1024 * 1024).contains(&size) {
+            return None;
+        }
+        let ptr = GlobalLock(h);
+        if ptr.is_null() {
+            return None;
+        }
+        let chars = std::slice::from_raw_parts(ptr.cast::<u16>(), size / 2);
+        let value = chars
+            .iter()
+            .position(|&c| c == 0)
+            .and_then(|n| String::from_utf16(&chars[..n]).ok());
+        let _ = GlobalUnlock(h);
+        value?
+    };
+    if text.trim().is_empty() || seq() != last.revision {
+        return None;
+    }
+    Some(text)
+}
 pub(super) fn read(
     state: &std::sync::Arc<super::super::AppState>,
     source: Target,
     hwnd: HWND,
-) -> Option<String> {
+) -> Result<String, Option<u32>> {
+    let before = seq();
     if !source.active() {
-        return None;
+        tracing::warn!("[TRANSLATE] focus lost before probe");
+        return Err(None);
     }
     let result = direct(source);
     if !source.active() {
-        return None;
+        tracing::warn!("[TRANSLATE] focus lost during probe");
+        return Err(None);
     }
     match result {
-        Selection::Text(text) => Some(text),
-        Selection::Protected => None,
-        Selection::Missing if source.terminal() => None,
-        Selection::Missing => super::super::with_paused_monitor(state, || fallback(source, hwnd)),
+        Selection::Text(text) => {
+            RECENT.lock().take();
+            Ok(text)
+        }
+        Selection::Protected => {
+            tracing::warn!("[TRANSLATE] protected input");
+            RECENT.lock().take();
+            Err(None)
+        }
+        Selection::Missing if source.terminal() => {
+            tracing::warn!("[TRANSLATE] terminal copy suppressed");
+            Err(None)
+        }
+        Selection::Missing => {
+            if let Some(text) = confirm_copy(source, hwnd) {
+                return Ok(text);
+            }
+            if before != seq() {
+                return Err(None);
+            }
+            if let Some(text) = super::super::with_paused_monitor(state, || fallback(source, hwnd))
+            {
+                RECENT.lock().take();
+                return Ok(text);
+            }
+            let now = Instant::now();
+            let mut last = RECENT.lock();
+            if let Some(copy) = last
+                .as_mut()
+                .filter(|c| c.valid(source, before, now) && before == seq() && source.active())
+            {
+                copy.offered = None;
+                return Err(Some(before));
+            }
+            Err(None)
+        }
     }
 }
 
 // Short non-activating tip, independent of Windows notification settings.
-pub(super) fn hint() {
+pub(super) fn hint(revision: Option<u32>) {
+    let offer = revision.is_some();
     static SHOWING: AtomicBool = AtomicBool::new(false);
     if SHOWING.swap(true, Ordering::AcqRel) {
         return;
     }
     if std::thread::Builder::new()
         .name("selection-hint".into())
-        .spawn(|| {
+        .spawn(move || {
             unsafe {
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
@@ -455,7 +627,11 @@ pub(super) fn hint() {
                 if let Ok(h) = CreateWindowExW(
                     WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
                     w!("STATIC"),
-                    w!("未获取到文字，请重新选中后再试"),
+                    if offer {
+                        w!("再按一次快捷键，翻译刚复制的文字")
+                    } else {
+                        w!("未获取到文字，请重新选中后再试")
+                    },
                     WS_POPUP | WINDOW_STYLE(0x201),
                     x,
                     y,
@@ -468,8 +644,32 @@ pub(super) fn hint() {
                 ) {
                     let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
                     let start = Instant::now();
+                    if let Some(id) = revision
+                        && let Some(c) = RECENT.lock().as_mut().filter(|c| {
+                            c.revision == id
+                                && seq() == id
+                                && c.source.active()
+                                && IsWindowVisible(h).as_bool()
+                        })
+                    {
+                        c.offered = Some(start);
+                        tracing::info!("[TRANSLATE] recent copy confirmation offered");
+                    }
                     let mut msg = MSG::default();
-                    while start.elapsed() < Duration::from_millis(1450) {
+                    while start.elapsed() < Duration::from_millis(if offer { 3000 } else { 1450 }) {
+                        if let Some(id) = revision {
+                            let mut ticket = RECENT.lock();
+                            let Some(c) = ticket
+                                .as_mut()
+                                .filter(|c| c.revision == id && c.offered == Some(start))
+                            else {
+                                break;
+                            };
+                            if !c.source.active() || seq() != id {
+                                c.offered = None;
+                                break;
+                            }
+                        }
                         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                             DispatchMessageW(&msg);
                         }
@@ -537,6 +737,14 @@ pub(crate) fn check_isolated_restore() {
             }
             let backup = Snapshot::capture(edit).unwrap();
             SendMessageW(edit, WM_COPY, None, None);
+            let recent = Recent {
+                source,
+                revision: seq(),
+                seen: Instant::now(),
+                offered: None,
+            };
+            assert_eq!(read_revision(edit, recent).as_deref(), Some("selection"));
+            assert_eq!(seq(), recent.revision);
             let (read, version) = poll_text(
                 backup.sequence,
                 source,
@@ -548,6 +756,7 @@ pub(crate) fn check_isolated_restore() {
             assert_eq!(read.as_deref(), Some("selection"));
             if kind == 3 {
                 ctx.set_text("later".into()).unwrap();
+                assert!(read_revision(edit, recent).is_none());
             }
             backup.restore(edit, version.unwrap(), source);
             match kind {
@@ -584,6 +793,39 @@ pub(crate) fn check_isolated_restore() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_explicit_recent_same_copy() {
+        let now = Instant::now();
+        let mut copy = Recent {
+            source: SRC,
+            revision: 22,
+            seen: now,
+            offered: None,
+        };
+        let next = now + Duration::from_secs(1);
+        assert!(!copy.confirmed(SRC, 22, next));
+        copy.offered = Some(now);
+        assert!(copy.confirmed(SRC, 22, next));
+        assert!(!copy.confirmed(SRC, 22, now));
+        assert!(!copy.confirmed(SRC, 23, next));
+        assert!(!copy.confirmed(
+            Target {
+                focus: 123456,
+                ..SRC
+            },
+            22,
+            next
+        ));
+        assert!(!copy.confirmed(SRC, 22, now + Duration::from_secs(4)));
+        assert!(!copy.valid(SRC, 22, now + Duration::from_secs(16)));
+    }
+    #[test]
+    fn shared_binary_requires_full_path() {
+        assert!(same_binary("C:/foo/app.exe", "C:/foo/app.exe"));
+        assert!(!same_binary("C:/foo/app.exe", "D:/foo/app.exe"));
+        assert!(!same_binary("", ""));
+        assert!(!related_writer(0, 0));
+    }
     const SRC: Target = Target {
         window: 9,
         process: 42,

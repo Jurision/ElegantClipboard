@@ -321,10 +321,17 @@ impl CRHandler for MonitorHandler {
         let max_image_bytes = settings.max_image_bytes;
         let capture_dir = self.capture_dir.read().clone();
 
+        let observe = crate::commands::translate::selection::observe_copy();
         let Some(content) = read_clipboard_content_with_retry(max_image_bytes, &capture_dir) else {
             return;
         };
 
+        observe(matches!(
+            &content,
+            ClipboardContent::Text(_)
+                | ClipboardContent::Html { text: Some(_), .. }
+                | ClipboardContent::Rtf { text: Some(_), .. }
+        ));
         let group_id = *self.active_group_id.lock();
 
         let item = CaptureWorkItem {
@@ -1053,7 +1060,7 @@ mod tests {
             <html>
             <head><style>td { color: #000; }</style></head>
             <body>
-            <table><tr><td><img src="file:///C:\Users\tester\AppData\Local\Temp\ksohtml\clip_cell_image127.png"></td></tr></table>
+            <table><tr><td><img src="file:///C:\Fixtures\tester\AppData\Local\Temp\ksohtml\clip_cell_image127.png"></td></tr></table>
             </body>
             </html>
         "#;
@@ -1064,7 +1071,7 @@ mod tests {
                 Some(r#"=DISPIMG("ID_4C81F4FC02BB474CA8B244DA2AD14E5E",1)"#)
             ),
             Some(PathBuf::from(
-                r"C:\Users\tester\AppData\Local\Temp\ksohtml\clip_cell_image127.png"
+                r"C:\Fixtures\tester\AppData\Local\Temp\ksohtml\clip_cell_image127.png"
             ))
         );
     }

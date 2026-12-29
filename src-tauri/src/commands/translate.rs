@@ -771,7 +771,7 @@ fn trigger_translate_selection(app: &tauri::AppHandle, source: selection::Target
         .get_webview_window("main")
         .and_then(|window| window.hwnd().ok())
     else {
-        selection::hint();
+        selection::hint(None);
         return;
     };
     match selection::read(
@@ -779,7 +779,7 @@ fn trigger_translate_selection(app: &tauri::AppHandle, source: selection::Target
         source,
         windows::Win32::Foundation::HWND(raw.0.cast()),
     ) {
-        Some(text) => {
+        Ok(text) => {
             tracing::info!(
                 "[TRANSLATE] got text ({} chars), dispatching to UI thread",
                 text.len()
@@ -803,9 +803,9 @@ fn trigger_translate_selection(app: &tauri::AppHandle, source: selection::Target
                 );
             }
         }
-        None => {
+        Err(offer) => {
             tracing::warn!("[TRANSLATE] no verified selection");
-            selection::hint();
+            selection::hint(offer);
         }
     }
 }
