@@ -61,12 +61,12 @@ export function TextEditor() {
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [text, originalText]);
+  }, [text, originalText, saving]);
 
   const hasChanges = text !== originalText;
 
   const handleSave = async () => {
-    if (!hasChanges || saving) return;
+    if (!hasChanges || saving || !text.trim()) return;
     setSaving(true);
     try {
       const deleted = await invoke<boolean>("update_text_content", { id, newText: text });
@@ -83,7 +83,7 @@ export function TextEditor() {
   };
 
   const handleSaveAndClose = async () => {
-    if (saving) return;
+    if (saving || (hasChanges && !text.trim())) return;
     if (hasChanges) {
       setSaving(true);
       try {
@@ -139,7 +139,7 @@ export function TextEditor() {
             <Button
               size="sm"
               onClick={handleSaveAndClose}
-              disabled={saving}
+              disabled={saving || (hasChanges && !text.trim())}
             >
               {saving ? t("textEditor.saving") : hasChanges ? t("textEditor.saveAndClose") : t("textEditor.close")}
             </Button>

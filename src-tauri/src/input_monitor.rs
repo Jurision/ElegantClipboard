@@ -40,6 +40,20 @@ static MAIN_WINDOW: Mutex<Option<WebviewWindow>> = Mutex::new(None);
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
+#[cfg(windows)]
+static TEXT_PREVIEW_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Keep preview interactions inside the clipboard without querying WebView2 in a hook.
+#[cfg(windows)]
+pub(crate) fn set_text_preview_handle(raw: isize) {
+    TEXT_PREVIEW_HWND.store(raw, Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+fn text_preview_has_focus(raw: isize) -> bool {
+    raw != 0 && raw == TEXT_PREVIEW_HWND.load(Ordering::Relaxed)
+}
+
 static TRANSLATE_WINDOW: Mutex<Option<WebviewWindow>> = Mutex::new(None);
 
 static TRANSLATE_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -273,7 +287,7 @@ pub fn save_current_focus() {
     let hwnd = unsafe { GetForegroundWindow() };
     let val = hwnd.0 as isize;
     let main_raw = MAIN_HWND.load(Ordering::Relaxed);
-    if main_raw != 0 && val == main_raw {
+    if (main_raw != 0 && val == main_raw) || text_preview_has_focus(val) {
         return;
     }
     PREV_FOREGROUND_HWND.store(val, Ordering::Relaxed);
@@ -452,7 +466,10 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 // 若本窗口已是前台（如搜索框聚焦），让按键正常走 DOM 路径
                 let main_raw = MAIN_HWND.load(Ordering::Relaxed);
                 let fg = unsafe { GetForegroundWindow() };
-                if main_raw != 0 && fg.0 as isize != main_raw {
+                if main_raw != 0
+                    && fg.0 as isize != main_raw
+                    && !text_preview_has_focus(fg.0 as isize)
+                {
                     let nav_key = match info.vkCode {
                         v if v == u32::from(VK_UP.0) => Some("ArrowUp"),
                         v if v == u32::from(VK_DOWN.0) => Some("ArrowDown"),
@@ -521,6 +538,14 @@ fn is_mouse_outside_hwnd(raw: isize) -> bool {
 #[cfg(windows)]
 fn is_mouse_outside_window(_window: &WebviewWindow) -> bool {
     let outside = is_mouse_outside_hwnd(MAIN_HWND.load(Ordering::Relaxed));
+    let preview = TEXT_PREVIEW_HWND.load(Ordering::Relaxed);
+    if outside
+        && preview != 0
+        && unsafe { IsWindowVisible(HWND(preview as *mut _)) }.as_bool()
+        && !is_mouse_outside_hwnd(preview)
+    {
+        return false;
+    }
     if outside {
         debug!("点击检测: cursor outside main window");
     }
@@ -620,4 +645,15 @@ fn handle_click_outside() {
             crate::commands::window::hide_main_window_inner(app, window);
         }
     });
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn only_the_active_preview_owns_its_keyboard_focus() {
+    set_text_preview_handle(123);
+    assert!(text_preview_has_focus(123));
+    assert!(!text_preview_has_focus(456));
+    set_text_preview_handle(0);
+    assert!(!text_preview_has_focus(123));
+    assert!(!text_preview_has_focus(0));
 }

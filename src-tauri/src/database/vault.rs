@@ -27,7 +27,7 @@ fn sql<T>(r: rusqlite::Result<T>) -> Result<T> {
 }
 
 /// DPAPI uses the current user's profile. Both input and output are wiped on drop.
-fn dpapi(data: &mut [u8], decrypt: bool) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn dpapi(data: &mut [u8], decrypt: bool) -> Result<Zeroizing<Vec<u8>>> {
     let input = CRYPT_INTEGER_BLOB {
         cbData: data.len().try_into().map_err(|_| LOCKED)?,
         pbData: data.as_mut_ptr(),
@@ -526,6 +526,41 @@ mod tests {
         );
     }
     #[test]
+    fn interrupted_write_recovers_committed_rows() {
+        let key = "EC_TEST_WAL_CHILD_UUID";
+        if let Ok(id) = std::env::var(key) {
+            let path = std::env::temp_dir().join(format!(
+                "测试 vault '{}'",
+                uuid::Uuid::parse_str(&id).unwrap()
+            ));
+            let db = Database::new(path.join("clipboard.db")).unwrap();
+            add(&db);
+            db.write_connection()
+                .lock()
+                .execute_batch("BEGIN IMMEDIATE; DELETE FROM clipboard_items;")
+                .unwrap();
+            std::process::exit(73);
+        }
+        let dir = Fixture::new();
+        let id = dir
+            .0
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split('\'')
+            .nth(1)
+            .unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("interrupted_write_recovers_committed_rows")
+            .env(key, id)
+            .status()
+            .unwrap();
+        assert_eq!(result.code(), Some(73));
+        verify_search(&dir.db());
+    }
+
+    #[test]
     fn wal_restart_and_vacuum() {
         let dir = Fixture::new();
         {
@@ -623,6 +658,7 @@ mod tests {
         {
             let db = a.db();
             add(&db);
+            db.write_connection().lock().execute_batch("INSERT INTO groups(id,name) VALUES(42,'Sample');INSERT INTO settings(key,value) VALUES('synthetic_test','preserved'); UPDATE clipboard_items SET is_favorite=1,group_id=42;").unwrap();
             export(
                 &db.write_connection().lock(),
                 &copy,
@@ -638,7 +674,24 @@ mod tests {
         let s = from_archive(&b.path(), bytes(), &password).unwrap();
         fs::rename(&s.0, b.path().with_added_extension("import")).unwrap();
         apply_import(&b.path()).unwrap();
-        verify_search(&b.db());
+        let restored = b.db();
+        {
+            let lock = restored.write_connection();
+            let conn = lock.lock();
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM clipboard_items c JOIN groups g ON c.group_id=g.id WHERE g.name='Sample' AND c.is_favorite=1",[],|r| r.get::<_,i64>(0)).unwrap(),1);
+            assert_eq!(
+                conn.query_row(
+                    "SELECT value FROM settings WHERE key='synthetic_test'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+                "preserved"
+            );
+            conn.execute("UPDATE clipboard_items SET group_id=NULL", [])
+                .unwrap();
+        }
+        verify_search(&restored);
     }
     #[test]
     fn legacy_zip_database_is_rekeyed_before_staging() {

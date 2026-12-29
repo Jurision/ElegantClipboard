@@ -163,9 +163,9 @@ function syncPreviewPresentation() {
   void emitTo("image-preview", "image-preview-theme", payload).catch(() => {});
 }
 
-function syncPreviewWindowEffects(windowEffect: string) {
+function syncPreviewWindowEffects() {
   if (!isMainThemeWindow()) return;
-  void invoke("sync_preview_window_effects", { windowEffect }).catch((error) => {
+  void invoke("sync_preview_window_effects").catch((error) => {
     logError("Failed to sync preview window effects:", error);
   });
 }
@@ -219,7 +219,7 @@ export function initTheme(): Promise<void> {
     if (state.windowEffect !== prev.windowEffect) {
       applyWindowEffect();
       _lastPreviewPresentation = getPreviewPresentation();
-      syncPreviewWindowEffects(state.windowEffect);
+      syncPreviewWindowEffects();
       syncPreviewPresentation();
     }
     if (state.darkMode !== prev.darkMode) {

@@ -428,6 +428,54 @@ fn translate_openai(
 }
 
 /// 翻译文本（Tauri 命令）
+// Only encrypted, bounded, session-local results. The key contains no raw credentials.
+type CacheEntry = (
+    blake3::Hash,
+    std::time::Instant,
+    zeroize::Zeroizing<Vec<u8>>,
+);
+#[derive(Default)]
+struct TranslationCache(std::collections::VecDeque<CacheEntry>);
+impl TranslationCache {
+    fn lookup(&mut self, key: blake3::Hash) -> Option<String> {
+        self.0
+            .retain(|(_, at, _)| at.elapsed() < std::time::Duration::from_secs(600));
+        let (_, _, data) = self.0.iter_mut().find(|(k, _, _)| *k == key)?;
+        let clear = crate::database::vault::dpapi(data, true).ok()?;
+        std::str::from_utf8(&clear).ok().map(str::to_owned)
+    }
+    fn remember(&mut self, key: blake3::Hash, result: &str) {
+        if result.trim().is_empty() || result.len() > 65536 {
+            return;
+        }
+        let mut bytes = zeroize::Zeroizing::new(result.as_bytes().to_vec());
+        if let Ok(sealed) = crate::database::vault::dpapi(&mut bytes, false) {
+            self.0.retain(|(k, _, _)| *k != key);
+            self.0.push_front((key, std::time::Instant::now(), sealed));
+            self.0.truncate(64);
+        }
+    }
+}
+fn translation_key(parts: &[&str]) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    for part in parts {
+        hash.update(&part.len().to_le_bytes());
+        hash.update(part.as_bytes());
+    }
+    hash.finalize()
+}
+#[test]
+fn encrypted_cache_partitions_and_expires() {
+    let key = translation_key(&["ab", "c"]);
+    let mut c = TranslationCache::default();
+    c.remember(key, "example result");
+    assert!(!c.0[0].2.windows(14).any(|w| w == b"example result"));
+    assert_eq!(c.lookup(key).as_deref(), Some("example result"));
+    assert_eq!(c.lookup(translation_key(&["a", "bc"])), None);
+    c.0[0].1 -= std::time::Duration::from_secs(601);
+    assert_eq!(c.lookup(key), None);
+}
+
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn translate_text(
@@ -447,11 +495,36 @@ pub async fn translate_text(
     openai_endpoint: Option<String>,
     openai_api_key: Option<String>,
     openai_model: Option<String>,
+    refresh: Option<bool>,
 ) -> Result<String, String> {
     ensure_translate_available(&state.db)?;
     tokio::task::spawn_blocking(move || {
+        static CACHE: std::sync::LazyLock<parking_lot::Mutex<TranslationCache>> =
+            std::sync::LazyLock::new(Default::default);
+        let key = translation_key(&[
+            &text,
+            &from,
+            &to,
+            &provider,
+            &proxy_mode,
+            &proxy_url,
+            deeplx_endpoint.as_deref().unwrap_or_default(),
+            google_api_key.as_deref().unwrap_or_default(),
+            baidu_app_id.as_deref().unwrap_or_default(),
+            baidu_secret_key.as_deref().unwrap_or_default(),
+            youdao_app_key.as_deref().unwrap_or_default(),
+            youdao_app_secret.as_deref().unwrap_or_default(),
+            openai_endpoint.as_deref().unwrap_or_default(),
+            openai_api_key.as_deref().unwrap_or_default(),
+            openai_model.as_deref().unwrap_or_default(),
+        ]);
+        if refresh != Some(true)
+            && let Some(result) = CACHE.lock().lookup(key)
+        {
+            return Ok(result);
+        }
         let client = build_client(&proxy_mode, &proxy_url)?;
-        match provider.as_str() {
+        let result = match provider.as_str() {
             "microsoft" => translate_microsoft(&client, &text, &from, &to),
             "deeplx" => translate_deeplx(
                 &client,
@@ -494,7 +567,12 @@ pub async fn translate_text(
                 &openai_model.unwrap_or_default(),
             ),
             other => Err(format!("TRANSLATE:UNSUPPORTED_PROVIDER:{other}")),
+        }?;
+        if result.trim().is_empty() {
+            return Err("TRANSLATE:EMPTY_RESULT".into());
         }
+        CACHE.lock().remember(key, &result);
+        Ok(result)
     })
     .await
     .map_err(|e| format!("TRANSLATE:TASK_FAILED:{e}"))?

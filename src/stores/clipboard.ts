@@ -38,7 +38,15 @@ export interface ClipboardItem {
   files_valid?: boolean;
 }
 
+type Period = "" | "today" | "yesterday" | "week";
 interface ClipboardState {
+  source: string;
+  period: Period;
+  setFilters: (source: string, period: Period) => void;
+  nextOffset: number | null;
+  pendingCount: number;
+  deleteError: boolean;
+  undoDelete: () => void;
   items: ClipboardItem[];
   isLoading: boolean;
   searchQuery: string;
@@ -58,6 +66,7 @@ interface ClipboardState {
     content_type?: string;
     limit?: number;
     offset?: number;
+    append?: boolean;
   }) => Promise<void>;
   setSearchQuery: (query: string) => void;
   setSelectedGroup: (group: string | null) => void;
@@ -107,34 +116,92 @@ async function doPaste(
   }
 }
 
+// Delay the destructive operation, never duplicate attachment data.
+const pending = new Map<number, string>();
+const deleting = new Set<number>();
+let deleteTimer: ReturnType<typeof setTimeout> | undefined;
+const visible = (item: ClipboardItem) => !pending.has(item.id) && !deleting.has(item.id);
+function stageDelete(ids: number[]) {
+  const state = useClipboardStore.getState();
+  const requested = new Set(ids);
+  for (const item of state.items) if (requested.has(item.id)) pending.set(item.id, item.content_hash);
+  if (!pending.size) return;
+  useClipboardStore.setState({ items: state.items.filter(visible), activeIndex:-1, pendingCount:pending.size,deleteError:false });
+  clearTimeout(deleteTimer);
+  deleteTimer=setTimeout(async () => {
+    const batch=[...pending.keys()];
+    const expected=[...pending.values()];
+    pending.clear();
+    batch.forEach(id=>deleting.add(id));
+    useClipboardStore.setState({pendingCount:0});
+    try {
+      const count=await invoke<number>("batch_delete_clipboard_items",{ids:batch,expected});
+      if(count!==batch.length) throw Error("record changed");
+    } catch {
+      useClipboardStore.setState({deleteError:true});
+      setTimeout(()=>useClipboardStore.setState({deleteError:false}),3500);
+    } finally {
+      batch.forEach(id=>deleting.delete(id));
+      await useClipboardStore.getState().fetchItems();
+    }
+  },5000);
+}
+
 export const useClipboardStore = create<ClipboardState>((set, get) => ({
+  source:"", period:"",pendingCount:0,deleteError:false,
+  undoDelete: () => {
+    clearTimeout(deleteTimer);
+    pending.clear();
+    set({pendingCount:0});
+    void get().fetchItems();
+  },
+  setFilters:(source,period)=>{
+    set({source,period,selectedIds:new Set(),lastSelectedIndex:-1,_resetToken:get()._resetToken+1});
+    void get().fetchItems();
+  },
   items: [],
   isLoading: false,
   searchQuery: "",
   selectedGroup: null,
   selectedGroupId: null,
   activeIndex: -1,
+  nextOffset:null,
   _fetchId: 0,
   _resetToken: 0,
 
   fetchItems: async (options = {}) => {
     const state = get();
+    const search=options.search ?? (state.searchQuery || null);
+    const paged=Boolean(search?.trim()) && options.limit===undefined;
+    if(options.append && (!paged || state.nextOffset===null || state.isLoading)) return;
+    const offset=options.append ? state.nextOffset! : options.offset ?? 0;
+    const pageSize=250;
     const fetchId = state._fetchId + 1;
     set({ isLoading: true, _fetchId: fetchId });
     try {
       const group = options.content_type ?? state.selectedGroup;
       const isFavoritesView = group === "__favorites__";
       const items = await invoke<ClipboardItem[]>("get_clipboard_items", {
-        search: options.search ?? (state.searchQuery || null),
+        search,
+        ...(state.source && {source:state.source}),
+        ...(state.period && {period:state.period}),
         contentType: isFavoritesView ? null : group,
         pinnedOnly: false,
         favoriteOnly: isFavoritesView,
         groupId: state.selectedGroupId,
-        limit: options.limit,
-        offset: options.offset ?? 0,
+        limit:paged ? pageSize+1 : options.limit,
+        offset,
       });
       if (get()._fetchId === fetchId) {
-        set({ items, isLoading: false, activeIndex: -1 });
+        const existing=options.append ? get().items : [];
+        const known=new Set(existing.map(item=>item.id));
+        const incoming=paged ? items.slice(0,pageSize):items;
+        set({
+          items:[...existing,...incoming.filter(item=>visible(item)&&!known.has(item.id))],
+          nextOffset:paged && items.length>pageSize ? offset+pageSize:null,
+          isLoading:false,
+          activeIndex:options.append ? get().activeIndex:-1
+        });
       }
     } catch (error) {
       if (get()._fetchId === fetchId) {
@@ -145,7 +212,7 @@ export const useClipboardStore = create<ClipboardState>((set, get) => ({
   },
 
   setSearchQuery: (query: string) => {
-    set({ searchQuery: query });
+    if(query!==get().searchQuery) set({ searchQuery: query, _fetchId:get()._fetchId+1, isLoading:false,nextOffset:null });
     // 仅更新查询状态，防抖在 App.tsx 中处理
   },
 
@@ -213,16 +280,7 @@ export const useClipboardStore = create<ClipboardState>((set, get) => ({
     }
   },
 
-  deleteItem: async (id: number) => {
-    try {
-      await invoke("delete_clipboard_item", { id });
-      set((state) => ({
-        items: state.items.filter((item) => item.id !== id),
-      }));
-    } catch (error) {
-      logError("Failed to delete item:", error);
-    }
-  },
+  deleteItem: async (id: number) => { stageDelete([id]); },
 
   copyToClipboard: async (id: number) => {
     try {
@@ -259,14 +317,14 @@ export const useClipboardStore = create<ClipboardState>((set, get) => ({
 
   applyCaptureUpdate: async (id: number) => {
     const state = get();
-    if (state.searchQuery) {
+    if (state.searchQuery || state.period || state.source) {
       await get().fetchItems();
       return;
     }
 
     try {
       const item = await invoke<ClipboardItem | null>("get_clipboard_item", { id });
-      if (!item) {
+      if (!item || !visible(item) || get()._fetchId !== state._fetchId) {
         return;
       }
       if (!matchesListFilter(item, state.selectedGroup, state.selectedGroupId)) {
@@ -285,7 +343,7 @@ export const useClipboardStore = create<ClipboardState>((set, get) => ({
   resetView: async () => {
     // 仅重置搜索和类型筛选，保留分组选择
     set((state) => ({
-      searchQuery: "",
+      searchQuery: "",source:"",period:"",
       selectedGroup: null,
       batchMode: false,
       selectedIds: new Set(),
@@ -299,8 +357,12 @@ export const useClipboardStore = create<ClipboardState>((set, get) => ({
     const unlistenPasteSound = await setupPasteSoundListeners();
 
     // 防抖合并快速连续的剪贴板变化事件，避免 IPC 风暴
-    const debouncedCaptureUpdate = debounce(async (id: number) => {
-      await get().applyCaptureUpdate(id);
+    const captures = new Set<number>();
+    const debouncedCaptureUpdate = debounce(async () => {
+      const ids = [...captures];
+      captures.clear();
+      if(ids.length===1) await get().applyCaptureUpdate(ids[0]);
+      else await get().fetchItems();
       playCopySound("after_success");
     }, 50, { leading: false, trailing: true });
 
@@ -310,9 +372,11 @@ export const useClipboardStore = create<ClipboardState>((set, get) => ({
         return;
       }
       playCopySound("immediate");
-      void debouncedCaptureUpdate(id);
+      captures.add(id);
+      void debouncedCaptureUpdate();
     });
     return () => {
+      debouncedCaptureUpdate.cancel();
       unlistenPasteSound();
       unlisten();
     };
@@ -356,13 +420,8 @@ export const useClipboardStore = create<ClipboardState>((set, get) => ({
   batchDelete: async () => {
     const { selectedIds } = get();
     if (selectedIds.size === 0) return;
-    try {
-      await invoke("batch_delete_clipboard_items", { ids: Array.from(selectedIds) });
-      set({ selectedIds: new Set(), batchMode: false, lastSelectedIndex: -1 });
-      await get().refresh();
-    } catch (error) {
-      logError("Failed to batch delete:", error);
-    }
+    stageDelete([...selectedIds]);
+    set({ selectedIds: new Set(), batchMode: false, lastSelectedIndex: -1 });
   },
 }));
 

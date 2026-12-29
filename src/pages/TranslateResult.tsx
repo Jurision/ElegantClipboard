@@ -80,13 +80,13 @@ export function TranslateResult() {
     setThemeReady(true);
   }, []);
 
-  const doTranslate = useCallback(async (sourceText: string, provider?: TranslateProvider) => {
+  const doTranslate = useCallback(async (sourceText: string, provider?: TranslateProvider, refresh=false) => {
     if (!sourceText.trim()) return;
     const reqId = ++requestIdRef.current;
     setTranslating(true);
     setTranslateError("");
     try {
-      const result = await translateText(sourceText, provider);
+      const result = await translateText(sourceText, provider, refresh);
       if (reqId !== requestIdRef.current) return; // 过期请求，丢弃结果
       setTranslatedText(result);
     } catch (error) {
@@ -260,11 +260,11 @@ export function TranslateResult() {
             variant="ghost"
             size="sm"
             className="h-7 px-2 text-xs text-primary hover:text-primary hover:bg-primary-subtle"
-            onClick={() => doTranslate(text)}
+            onClick={() => doTranslate(text, undefined, true)}
             disabled={translating || !text.trim()}
           >
             <Translate16Regular className="w-3.5 h-3.5" />
-            {translating ? t("translateResult.translating") : t("translateResult.retranslate")}
+            {translating ? t("translateResult.translating") : translateError ? "重试" : t("translateResult.retranslate")}
           </Button>
         </div>
       </Card>

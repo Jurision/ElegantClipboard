@@ -326,9 +326,18 @@ export function ShortcutsTab({
     }
   };
 
+  const [issues,setIssues]=useState<string[]|null>(null);
+  useEffect(()=>{
+    let current=true;
+    const check=()=>invoke<string[]>("shortcut_health").then(v=>{if(current && Array.isArray(v))setIssues(v)}).catch(()=>{if(current)setIssues(null)});
+    void check();
+    window.addEventListener("focus",check);
+    return ()=>{current=false;window.removeEventListener("focus",check)};
+  },[settings.shortcut,quickPasteShortcuts,favPasteShortcuts]);
   return (
     <>
       <div className="space-y-3">
+        {issues && <div role="status" className={issues.length?"text-sm text-destructive":"text-xs text-muted-foreground"}>{issues.length ? issues.join(" · ")+"，请检查占用或更换组合键":"未检测到快捷键注册失败"}</div>}
         {/* Keyboard Navigation Card */}
         <SettingsCard>
           <SettingsCardHeader

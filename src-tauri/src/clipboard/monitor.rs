@@ -1087,6 +1087,35 @@ mod tests {
     }
 
     #[test]
+    fn image_burst_scale() {
+        if std::env::var_os("EC_SCALE_CHECK").is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("synthetic.png");
+        image::RgbaImage::from_fn(3840, 2160, |x, y| {
+            image::Rgba([x as u8, y as u8, (x ^ y) as u8, 255])
+        })
+        .save(&path)
+        .unwrap();
+        assert!(load_local_image_capture(&path, 1024, &dir).is_none());
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let Some(ClipboardContent::ImageFile(ref c)) =
+                load_local_image_capture(&path, 50 * 1024 * 1024, &dir)
+            else {
+                panic!("capture")
+            };
+            assert_eq!((c.width, c.height), (3840, 2160));
+            println!(
+                "SCALE image4k ms={} size={}",
+                t.elapsed().as_millis(),
+                c.byte_size
+            );
+        }
+    }
+    #[test]
     fn captures_wps_local_image_file() {
         let capture_dir = std::env::temp_dir().join(format!(
             "elegant_clipboard_wps_image_test_{}",

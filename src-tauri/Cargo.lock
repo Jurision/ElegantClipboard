@@ -1006,7 +1006,7 @@ checksum = "91622ff5e7162018101f2fea40d6ebf4a78bbe5a49736a2020649edf9693679e"
 
 [[package]]
 name = "elegant-clipboard"
-version = "9.9.9"
+version = "9.9.10"
 dependencies = [
  "base64 0.22.1",
  "blake3",

@@ -24,12 +24,9 @@ function applyPreviewPresentation(root, payload) {
     root.style.setProperty("--system-accent-l", parts[2] || "50%");
   }
 
-  const effect = payload.windowEffect || "none";
-  if (effect === "none") {
-    root.removeAttribute("data-window-effect");
-  } else {
-    root.setAttribute("data-window-effect", effect);
-  }
+  // Theme updates can carry the main window's material. The preview canvas
+  // must stay clear, with an opaque card even over a busy desktop.
+  root.removeAttribute("data-window-effect");
 
   if (payload.uiFontFamily) {
     root.style.setProperty("--ui-font-family", payload.uiFontFamily);

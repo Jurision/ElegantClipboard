@@ -213,6 +213,9 @@ mod tests {
         let data = b"only-private-fixture".repeat(20000);
         fs::write(root.join(name), &data).unwrap();
         fs::write(root.join("icons/empty"), []).unwrap();
+        fs::create_dir_all(root.join("images")).unwrap();
+        let sample = image::RgbaImage::from_pixel(120, 80, image::Rgba([7, 9, 40, 255]));
+        sample.save(root.join("images/sample.png")).unwrap();
         let key = vault::portable("fixture-only-1234").unwrap();
         let media = package(&root, &key, b"database").unwrap();
         let buf = fs::read(&media.0).unwrap();
@@ -229,7 +232,13 @@ mod tests {
         assert!(!target.join(name).exists());
         assert_eq!(
             restore(&target, &key, b"database", buf.as_slice()).unwrap(),
-            2
+            3
+        );
+        assert_eq!(
+            image::open(target.join("images/sample.png"))
+                .unwrap()
+                .into_rgba8(),
+            sample
         );
         assert_eq!(fs::read(target.join(name)).unwrap(), data);
         assert_eq!(fs::metadata(target.join("icons/empty")).unwrap().len(), 0);

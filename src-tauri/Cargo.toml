@@ -1,6 +1,6 @@
 [package]
 name = "elegant-clipboard"
-version = "9.9.9"
+version = "9.9.10"
 description = "An elegant Windows clipboard manager"
 authors = ["ASLant"]
 license = "MIT"

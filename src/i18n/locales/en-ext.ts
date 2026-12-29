@@ -49,6 +49,12 @@ export const extended = {
     invalid: "(invalid)",
   },
   textEditor: {
+    undo: "Undo",
+    autoSaved: "Saved automatically",
+    failed: "Save failed. Check the item and retry.",
+    emptyEdit: "Leaving this empty restores the original",
+    unavailable: "Could not read the original",
+    undoFailed: "Could not undo. The item may have changed.",
     title: "Edit text",
     unsaved: "● Unsaved",
     noContent: "No content",

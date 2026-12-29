@@ -33,6 +33,7 @@ import { HighlightText } from "@/components/HighlightText";
 import {
   type ClipboardItemDetail,
   sampleTextPreview,
+  textPreviewHandoff,
   getCachedTextPreviewContent,
   setCachedTextPreviewContent,
   TEXT_PREVIEW_MIN_W,
@@ -71,7 +72,9 @@ import { translateText } from "@/lib/translate";
 import { cn } from "@/lib/utils";
 import { useClipboardStore, ClipboardItem } from "@/stores/clipboard";
 import { useGroupStore } from "@/stores/groups";
+import { startHistoryEdit, useHistoryEdit } from "@/stores/history-edit";
 import { useUISettings } from "@/stores/ui-settings";
+import { InlineTextEditor } from "./InlineTextEditor";
 
 // ============ 类型定义 ============
 
@@ -162,6 +165,7 @@ const arePropsEqual = (
     item.image_path === nextItem.image_path &&
     item.files_valid === nextItem.files_valid &&
     item.preview === nextItem.preview &&
+    item.text_content === nextItem.text_content &&
     item.source_app_name === nextItem.source_app_name &&
     item.source_app_icon === nextItem.source_app_icon
   );
@@ -179,6 +183,7 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
   const isActiveIndex = useClipboardStore(
     (s) => index !== undefined && index >= 0 && s.activeIndex === index,
   );
+  const editing = useHistoryEdit((s) => s.id === item.id) && !isDragOverlay;
   const batchMode = useClipboardStore((s) => s.batchMode);
   const isSelected = useClipboardStore((s) => s.selectedIds.has(item.id));
   const toggleSelect = useClipboardStore((s) => s.toggleSelect);
@@ -320,7 +325,7 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
     isDragging,
   } = useSortable({
     id: sortId || `item-${item.id}`,
-    disabled: isDragOverlay || batchMode,
+    disabled: isDragOverlay || batchMode || editing,
     // 保持拖拽动画干净利落
     transition: {
       duration: 120,
@@ -361,6 +366,7 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
     textPreviewReqIdRef.current += 1;
     const closingLease = textPreviewLeaseRef.current;
     if (closingLease !== null) {
+      textPreviewHandoff.release(closingLease);
       textPreviewLM.revoke(closingLease);
       textPreviewLeaseRef.current = null;
     }
@@ -450,8 +456,10 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
 
     try {
       const uiState = useUISettings.getState();
+      textPreviewHandoff.claim(lease, hideTextPreview);
       await invoke("show_text_preview", {
         text: textContent,
+        query:useClipboardStore.getState().searchQuery,
         winX,
         winY,
         winWidth: winW,
@@ -483,12 +491,18 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
       textPreviewVisibleRef.current = true;
     } catch (error) {
       textPreviewVisibleRef.current = false;
+      textPreviewHandoff.release(lease);
       logError("Failed to show text preview:", error);
     }
-  }, [textPreviewEnabled, isTextLikeContent, previewPosition, resolveTextPreviewContent, sharpCorners]);
+  }, [textPreviewEnabled, isTextLikeContent, previewPosition, resolveTextPreviewContent, sharpCorners, hideTextPreview]);
 
   const handleTextMouseEnter = useCallback(() => {
     if (!textPreviewEnabled || !isTextLikeContent || batchMode) return;
+    const existing = textPreviewLeaseRef.current;
+    if (existing !== null && textPreviewVisibleRef.current && textPreviewLM.isCurrent(existing)) {
+      textPreviewHandoff.update(existing, "card", true);
+      return;
+    }
     textPreviewHoveringRef.current = true;
     textPreviewReqIdRef.current += 1;
     const reqId = textPreviewReqIdRef.current;
@@ -508,7 +522,12 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
   }, [textPreviewEnabled, isTextLikeContent, batchMode, clearTextPreviewTimer, showTextPreview, hoverPreviewDelay]);
 
   const handleTextMouseLeave = useCallback(() => {
-    hideTextPreview();
+    const lease = textPreviewLeaseRef.current;
+    if (lease !== null && textPreviewVisibleRef.current) {
+      textPreviewHandoff.update(lease, "card", false);
+    } else {
+      hideTextPreview();
+    }
   }, [hideTextPreview]);
 
   const handleTextWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
@@ -558,25 +577,35 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
     return () => { unlisten.then((fn) => fn()); };
   }, [hideTextPreview]);
 
-  const triggerTranslate = useCallback(async (forceRedo = false) => {
-    let shouldTranslate = true;
-    setTranslateStatus((prev) => {
-      if (prev !== "idle" && !forceRedo) { shouldTranslate = false; return "idle"; }
-      return "loading";
-    });
+  const translationId=useRef(0);
+  useEffect(()=>{
+    translationId.current++;
+    setTranslateStatus("idle");
     setTranslatedText("");
-    if (!shouldTranslate) return;
+    return ()=>{translationId.current++};
+  },[item.id,item.content_hash]);
+  const triggerTranslate = useCallback(async (forceRedo = false) => {
+    const id=++translationId.current;
+    setTranslatedText("");
+    if(translateStatus!=="idle" && !forceRedo && translateStatus!=="error"){
+      setTranslateStatus("idle");
+      return;
+    }
+    setTranslateStatus("loading");
     try {
-      const text = await resolveTextPreviewContent();
-      if (!text.trim()) { setTranslateStatus("idle"); return; }
-      const result = await translateText(text);
+      const text=await resolveTextPreviewContent();
+      if(id!==translationId.current)return;
+      if(!text.trim()){setTranslateStatus("idle");return;}
+      const result=await translateText(text,undefined,forceRedo);
+      if(id!==translationId.current)return;
       setTranslatedText(result);
       setTranslateStatus("done");
-    } catch (error) {
+    } catch(error){
+      if(id!==translationId.current)return;
       setTranslatedText(String(error));
       setTranslateStatus("error");
     }
-  }, [resolveTextPreviewContent]);
+  },[resolveTextPreviewContent,translateStatus]);
 
   const handleTranslateClick = useCallback((e: React.MouseEvent) => {
     e.stopPropagation();
@@ -670,6 +699,15 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
     }
   };
 
+  const handleEdit = () => {
+    hideTextPreview();
+    void startHistoryEdit(item.id);
+  };
+
+  if (editing) {
+    return <div ref={setNodeRef} style={style}><InlineTextEditor id={item.id} /></div>;
+  }
+
   // ---- 卡片内容 ----
 
   const cardContent = (
@@ -684,7 +722,15 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
           batchMode && isSelected && "bg-primary-faint",
           batchMode && !isSelected && "opacity-90",
         )}
+        onClickCapture={e=>{
+          if((e.target as Element).closest("[data-filter-source]")){
+            e.stopPropagation();
+            const s=useClipboardStore.getState();
+            if(item.source_app_name && !batchMode)s.setFilters(s.source===item.source_app_name?"":item.source_app_name,s.period);
+          }
+        }}
         onClick={handlePaste}
+        onMouseLeave={isTextLikeContent ? handleTextMouseLeave : undefined}
       >
         {justPasted && <div className="paste-flash-overlay" />}
         {justCopied && (
@@ -797,7 +843,10 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
               ref={textPreviewAnchorRef}
               className="flex-1 min-w-0 px-3 py-2.5"
               onMouseEnter={handleTextMouseEnter}
-              onMouseLeave={handleTextMouseLeave}
+              onMouseLeave={() => {
+                // Crossing the drag handle should not close an already visible preview.
+                if (!textPreviewVisibleRef.current) hideTextPreview();
+              }}
               onWheel={handleTextWheel}
             >
               <div
@@ -828,6 +877,7 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
               onTogglePin={handleTogglePin}
               onToggleFavorite={handleToggleFavorite}
               onCopy={handleCopy}
+              onEdit={isTextLikeContent ? handleEdit : undefined}
               onDelete={handleDelete}
               onTranslate={translateAvailable && isTextLikeContent ? handleTranslateClick : undefined}
               translateActive={translateStatus !== "idle"}
@@ -857,26 +907,18 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
             <p className={cn(
               "text-sm leading-relaxed whitespace-pre-wrap select-text cursor-text",
               translateStatus === "error" && "text-destructive",
-            )}>{translatedText}</p>
+            )}>{translatedText} {translateStatus==="error" && <button className="underline" onClick={()=>void triggerTranslate(true)}>重试</button>}</p>
           )}
         </div>
       )}
     </div>
   );
 
-  const handleEdit = async () => {
-    try {
-      await invoke("open_text_editor_window", { id: item.id });
-    } catch (error) {
-      logError("Failed to open editor:", error);
-    }
-  };
-
   // 上下文菜单配置
   const contextMenuItems: ContextMenuItemConfig[] | null = (() => {
     if (isDragOverlay || batchMode) return null;
     // 文本类内容（text/html/rtf/url）可编辑
-    if (item.content_type === "text" || item.content_type === "html" || item.content_type === "rtf" || item.content_type === "url") {
+    if (isTextLikeContent) {
       return [
         { icon: ClipboardPaste16Regular, label: t("clipboard.contextMenu.paste"), onClick: () => pasteContent(item.id) },
         { icon: TextDescription16Regular, label: t("clipboard.contextMenu.pastePlainText"), onClick: () => pasteAsPlainText(item.id) },
@@ -913,7 +955,7 @@ export const ClipboardItemCard = memo(function ClipboardItemCard({
       <>
         <ContextMenu>
           <ContextMenuTrigger asChild>{cardContent}</ContextMenuTrigger>
-          <ContextMenuContent className="w-48">
+          <ContextMenuContent className="w-48" onCloseAutoFocus={(e) => { if (useHistoryEdit.getState().id !== null) e.preventDefault(); }}>
             {contextMenuItems.map((mi, idx) => (
               <Fragment key={idx}>
                 {mi.separator && <ContextMenuSeparator />}

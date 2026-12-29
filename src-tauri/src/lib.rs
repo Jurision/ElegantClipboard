@@ -268,6 +268,47 @@ fn numpad_variant_str(shortcut_str: &str) -> Option<String> {
     }
 }
 
+static PASTE_FAILURES: parking_lot::RwLock<std::collections::BTreeMap<&'static str, Vec<String>>> =
+    parking_lot::RwLock::new(std::collections::BTreeMap::new());
+#[tauri::command]
+fn shortcut_health(app: tauri::AppHandle) -> Vec<String> {
+    let mut issues: Vec<String> = PASTE_FAILURES.read().values().flatten().cloned().collect();
+    let current = if win_v_registry::is_win_v_hotkey_disabled() {
+        Some("Win+V".to_owned())
+    } else {
+        CURRENT_SHORTCUT.read().clone()
+    };
+    if let Some(name) = current {
+        let key = if name == "Win+V" {
+            Some(Shortcut::new(Some(Modifiers::SUPER), Code::KeyV))
+        } else {
+            parse_shortcut(&name)
+        };
+        if !key.is_some_and(|sc| app.global_shortcut().is_registered(sc)) {
+            issues.push(format!("呼出 {name} 未注册"));
+        }
+    }
+    if let Some(state) = app.try_state::<std::sync::Arc<commands::AppState>>() {
+        let db = database::SettingsRepository::new(&state.db);
+        if [
+            "plugin_translate_enabled",
+            "translate_enabled",
+            "translate_selection_enabled",
+        ]
+        .iter()
+        .all(|k| db.get_bool(k, false))
+            && let Ok(Some(key)) = db.get("translate_selection_shortcut")
+            && !key.is_empty()
+            && !hotkey::fallback_active(&key)
+            && !parse_shortcut(&key).is_some_and(|sc| app.global_shortcut().is_registered(sc))
+        {
+            issues.push(format!("划词翻译 {key} 未注册"));
+        }
+    }
+    issues.sort();
+    issues
+}
+
 fn apply_paste_shortcuts(
     app: &tauri::AppHandle,
     shortcuts: &[String],
@@ -417,7 +458,21 @@ fn apply_paste_shortcuts(
         PasteKind::Quick => *CURRENT_QUICK_PASTE_SHORTCUTS.write() = applied,
         PasteKind::Favorite => *CURRENT_FAVORITE_PASTE_SHORTCUTS.write() = applied,
     }
+    PASTE_FAILURES.write().insert(
+        label,
+        failures
+            .keys()
+            .map(|slot| format!("{label} {slot} · {} 未注册", applied_name(kind, *slot)))
+            .collect(),
+    );
     failures
+}
+fn applied_name(kind: PasteKind, slot: u8) -> String {
+    let keys = match kind {
+        PasteKind::Quick => CURRENT_QUICK_PASTE_SHORTCUTS.read(),
+        PasteKind::Favorite => CURRENT_FAVORITE_PASTE_SHORTCUTS.read(),
+    };
+    keys.get(usize::from(slot) - 1).cloned().unwrap_or_default()
 }
 
 static FILE_LOG_GUARD: parking_lot::Mutex<Option<tracing_appender::non_blocking::WorkerGuard>> =
@@ -1146,6 +1201,7 @@ pub fn run() {
             is_winv_replacement_enabled,
             update_shortcut,
             get_current_shortcut,
+            shortcut_health,
             get_quick_paste_shortcuts,
             set_quick_paste_shortcut,
             get_favorite_paste_shortcuts,
@@ -1172,6 +1228,8 @@ pub fn run() {
             commands::clipboard::paste_text_direct,
             commands::clipboard::merge_paste_content,
             commands::clipboard::update_text_content,
+            commands::clipboard::edit_history_text,
+            commands::clipboard::forget_history_edit,
             commands::settings::get_running_apps,
             commands::settings::get_setting,
             commands::settings::set_setting,
